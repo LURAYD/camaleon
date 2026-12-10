@@ -1,0 +1,10 @@
+# Build & test artifacts
+sim_build/
+*.fst
+*.vcd
+*.vvp
+results.xml
+runs/
+__pycache__/
+*.pyc
+.pytest_cache/

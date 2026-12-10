@@ -1,0 +1,474 @@
+"""Cycle-accurate model of a Structured Spatial Wire Cell (WC0-WC3).
+
+100% single-clock posedge synchronous hardware model.
+Supports:
+- TX, RX, DUPLEX, TX_MIMIC (with STATIC_VAL/STATIC_MASK + FUZZ), RX_MATCH (with error tolerance)
+- On-the-fly bitwise payload extraction & mismatch_cnt accumulation (zero 32-bit popcount/compaction trees)
+- Optional 3-FF RX majority vote filter (rx_maj_en)
+- PWM / 1-Wire RX pulse-width decoder (rx_pwm_mode, rx_pwm_inv)
+- Dual-split waveform generator (T_SPLIT0, T_SPLIT1) + 16-bit LUT4 line coder
+- Open-drain pin control + generic wait-for-release clock stretching (CLK_SRC=3)
+- External clock edge triggering (CLK_SRC=1 rising / CLK_SRC=2 falling) for SPI/PS2 targets
+- Automatic start-edge arming for asynchronous RX (UART / unknown protocols)
+"""
+
+from dataclasses import dataclass
+from typing import Dict, Tuple
+
+# WireCell modes
+WC_IDLE = 0
+WC_TX = 1
+WC_RX = 2
+WC_DUPLEX = 3
+WC_TX_MIMIC = 4
+WC_RX_MATCH = 5
+
+# Clock sources
+CLK_INTERNAL = 0
+CLK_EXT_RISING = 1
+CLK_EXT_FALLING = 2
+CLK_INTERNAL_STRETCH = 3  # Open-drain clock with wait-for-release pause
+
+# RX start trigger
+RX_START_IMMEDIATE = 0
+RX_START_FALLING = 1
+RX_START_RISING = 2
+
+# Generic LUT4 line-coding constants (index = {raw_bit, prev_bit, phase, state_ff})
+LUT_NRZ = 0xFF00
+LUT_NRZ_INV = 0x00FF
+LUT_NRZI = 0xF00F
+LUT_MANCHESTER_8023 = 0xCC33  # bit 1: 0->1, bit 0: 1->0
+LUT_PWM_HIGH_FIRST = 0x3333   # WS2812: high while phase==0, low while phase==1
+LUT_PWM_LOW_FIRST = 0xCCCC    # 1-Wire write slot: low while phase==0, release while phase==1
+
+PIN_NONE = 0x1F
+
+
+@dataclass
+class WireCell:
+    cell_id: int
+
+    # Configuration registers (loaded via CSR writes or APPLY_LEARN)
+    data_pin: int = 0
+    rx_pin: int = 0
+    clk_pin: int = PIN_NONE
+    open_drain: bool = False
+    clk_open_drain: bool = False
+    clk_idle: int = 0       # CPOL
+    cpha: int = 0           # 0: sample on 1st edge, 1: sample on 2nd edge
+    mode: int = WC_IDLE
+    bit_order: int = 0      # 0 = LSB first, 1 = MSB first
+    period: int = 20
+    t_split0: int = 10
+    t_split1: int = 10
+    sample_offset: int = 10
+    clk_src: int = CLK_INTERNAL
+    rx_start_edge: int = RX_START_IMMEDIATE
+    lut4: int = LUT_NRZ
+    frame_len: int = 8      # 1..32 bits (WC0/1), 1..16 bits (WC2/3)
+    idle_out: int = 1       # Pin level driven when inactive (if driving)
+    drive_when_idle: bool = False
+
+    # Static mask & fuzz registers (used by TX_MIMIC / RX_MATCH / APPLY_LEARN)
+    static_val: int = 0
+    static_mask: int = 0
+    err_tol: int = 0
+    fuzz_en: bool = False
+    fuzz_bit: int = 0
+    fuzz_invert: bool = False
+    fuzz_delta: int = 0     # signed timing delta on fuzz_bit
+    rx_maj_en: bool = False
+    rx_pwm_mode: bool = False
+    rx_pwm_inv: bool = False
+
+    # Runtime datapath registers
+    active: bool = False
+    armed: bool = False
+    tx_data: int = 0        # Payload loaded by Micro-FSM / host
+    rx_raw: int = 0         # Raw captured frame (up to 32 bits)
+    rx_payload: int = 0     # Extracted variable bits (where static_mask == 0)
+    mismatch_cnt: int = 0
+    match_ok: bool = False
+
+    # Internal counters / state
+    bit_idx: int = 0
+    payload_idx: int = 0
+    rx_pay_idx: int = 0
+    timer: int = 0
+    prev_bit: int = 1       # Last line output level (for NRZI)
+    state_ff: int = 0
+    rx_hist: int = 0x3      # 2-bit shift reg for 3-FF RX majority filter
+    prev_rx_in: int = 1
+    prev_clk_in: int = 0
+    sampled_this_bit: bool = False
+    in_pulse: bool = False
+    stretch_wait_cnt: int = 0
+
+    # Outputs driven this cycle
+    out_data: int = 1
+    oe_data: int = 0
+    out_clk: int = 0
+    oe_clk: int = 0
+
+    # Sticky 1-cycle event flags emitted to Micro-FSM
+    ev_done: bool = False
+    ev_match: bool = False
+    ev_err: bool = False
+    ev_edge: bool = False
+
+    @property
+    def max_bits(self) -> int:
+        return 32 if self.cell_id < 2 else 16
+
+    @property
+    def data_mask(self) -> int:
+        return 0xFFFFFFFF if self.cell_id < 2 else 0xFFFF
+
+    @property
+    def has_fuzz(self) -> bool:
+        return self.cell_id < 2
+
+    def reset(self) -> None:
+        self.active = False
+        self.armed = False
+        self.bit_idx = 0
+        self.payload_idx = 0
+        self.rx_pay_idx = 0
+        self.timer = 0
+        self.prev_bit = self.idle_out & 1
+        self.state_ff = 0
+        self.sampled_this_bit = False
+        self.in_pulse = False
+        self.stretch_wait_cnt = 0
+        self.ev_done = False
+        self.ev_match = False
+        self.ev_err = False
+        self.ev_edge = False
+        self.rx_raw = 0
+        self.rx_payload = 0
+        self.mismatch_cnt = 0
+        self.match_ok = False
+        self._drive_idle()
+
+    def _drive_idle(self) -> None:
+        if self.drive_when_idle and self.mode in (WC_TX, WC_DUPLEX, WC_TX_MIMIC):
+            if self.open_drain:
+                self.out_data = 0
+                self.oe_data = 0 if self.idle_out else 1
+            else:
+                self.out_data = self.idle_out & 1
+                self.oe_data = 1
+        else:
+            self.out_data = 0
+            self.oe_data = 0
+
+        if (
+            self.drive_when_idle
+            and self.clk_pin != PIN_NONE
+            and self.clk_src in (CLK_INTERNAL, CLK_INTERNAL_STRETCH)
+        ):
+            if self.clk_open_drain:
+                self.out_clk = 0
+                self.oe_clk = 0 if self.clk_idle else 1
+            else:
+                self.out_clk = self.clk_idle & 1
+                self.oe_clk = 1
+        else:
+            self.out_clk = 0
+            self.oe_clk = 0
+
+    def start(self, tx_word: int = 0, pin_in: int = 1, clk_in: int = 0) -> None:
+        self.tx_data = tx_word & self.data_mask
+        self.rx_raw = 0
+        self.rx_payload = 0
+        self.mismatch_cnt = 0
+        self.match_ok = False
+        self.bit_idx = 0
+        self.payload_idx = 0
+        self.rx_pay_idx = 0
+        self.timer = 0
+        self.sampled_this_bit = False
+        self.in_pulse = False
+        self.stretch_wait_cnt = 0
+        self.rx_hist = 0x3 if (pin_in & 1) else 0x0
+        self.prev_rx_in = pin_in & 1
+        self.prev_clk_in = clk_in & 1
+        self.prev_bit = self.idle_out & 1
+        self.ev_done = False
+        self.ev_match = False
+        self.ev_err = False
+        self.ev_edge = False
+
+        if self.mode in (WC_RX, WC_RX_MATCH) and self.rx_start_edge != RX_START_IMMEDIATE:
+            self.armed = True
+            self.active = False
+        else:
+            self.armed = False
+            self.active = True
+
+    def stop(self) -> None:
+        self.active = False
+        self.armed = False
+        self._drive_idle()
+
+    def _current_tx_bit(self) -> Tuple[int, int]:
+        """Return (raw_bit, active_period) for current bit_idx."""
+        if self.bit_order == 0:
+            logical_idx = self.bit_idx
+        else:
+            logical_idx = (self.frame_len - 1) - self.bit_idx
+
+        if self.mode == WC_TX_MIMIC:
+            if (self.static_mask >> logical_idx) & 1:
+                raw_bit = (self.static_val >> logical_idx) & 1
+            else:
+                raw_bit = (self.tx_data >> self.payload_idx) & 1
+        else:
+            raw_bit = (self.tx_data >> logical_idx) & 1
+
+        eff_period = self.period
+        if self.has_fuzz and self.fuzz_en and logical_idx == self.fuzz_bit:
+            if self.fuzz_invert:
+                raw_bit ^= 1
+            eff_period = max(2, self.period + self.fuzz_delta)
+
+        return raw_bit & 1, eff_period
+
+    def _eval_lut(self, raw_bit: int, phase: int) -> int:
+        idx = ((raw_bit & 1) << 3) | ((self.prev_bit & 1) << 2) | ((phase & 1) << 1) | (self.state_ff & 1)
+        return (self.lut4 >> idx) & 1
+
+    def _set_data_drive(self, val: int) -> None:
+        val &= 1
+        if self.open_drain:
+            self.out_data = 0
+            self.oe_data = 0 if val else 1
+        else:
+            self.out_data = val
+            self.oe_data = 1
+
+    def _set_clk_drive(self, val: int) -> None:
+        val &= 1
+        if self.clk_open_drain:
+            self.out_clk = 0
+            self.oe_clk = 0 if val else 1
+        else:
+            self.out_clk = val
+            self.oe_clk = 1
+
+    def _finish_frame(self) -> None:
+        self.active = False
+        self.ev_done = True
+        if self.mode == WC_RX_MATCH:
+            self.match_ok = self.mismatch_cnt <= self.err_tol
+            self.ev_match = self.match_ok
+            self.ev_err = not self.match_ok
+        else:
+            self.rx_payload = self.rx_raw
+        self._drive_idle()
+
+    def _record_rx_bit(self, sample: int) -> None:
+        """Record 1 RX bit and perform on-the-fly payload compaction & mismatch counting."""
+        sample &= 1
+        if self.bit_order == 0:
+            logical_idx = self.bit_idx
+        else:
+            logical_idx = (self.frame_len - 1) - self.bit_idx
+        if sample:
+            self.rx_raw = (self.rx_raw | (1 << logical_idx)) & self.data_mask
+
+        if self.mode == WC_RX_MATCH:
+            is_stat = (self.static_mask >> logical_idx) & 1
+            exp_val = (self.static_val >> logical_idx) & 1
+            if is_stat:
+                if sample != exp_val:
+                    self.mismatch_cnt = min(63, self.mismatch_cnt + 1)
+            else:
+                if self.bit_order == 0:
+                    if sample:
+                        self.rx_payload = (self.rx_payload | (1 << self.rx_pay_idx)) & self.data_mask
+                    self.rx_pay_idx = min(31, self.rx_pay_idx + 1)
+                else:
+                    self.rx_payload = ((self.rx_payload << 1) | sample) & self.data_mask
+
+    def _advance_bit_index(self, last_line_val: int) -> None:
+        if self.mode == WC_TX_MIMIC:
+            logical_idx = self.bit_idx if self.bit_order == 0 else (self.frame_len - 1) - self.bit_idx
+            if not ((self.static_mask >> logical_idx) & 1):
+                self.payload_idx += 1
+        self.prev_bit = last_line_val & 1
+        self.bit_idx += 1
+        self.timer = 0
+        self.sampled_this_bit = False
+        self.stretch_wait_cnt = 0
+        if self.bit_idx >= self.frame_len:
+            self._finish_frame()
+
+    def step(self, pins_in_sync: int) -> Dict[int, Tuple[int, int]]:
+        """Advance 1 clock cycle. Returns {pin_idx: (out_val, oe)} driven by this cell."""
+        self.ev_done = False
+        self.ev_match = False
+        self.ev_err = False
+        self.ev_edge = False
+
+        raw_rx_in = (pins_in_sync >> self.rx_pin) & 1 if self.rx_pin < 19 else 1
+        h0 = self.rx_hist & 1
+        h1 = (self.rx_hist >> 1) & 1
+        maj3 = 1 if (raw_rx_in + h0 + h1) >= 2 else 0
+        rx_in = maj3 if self.rx_maj_en else raw_rx_in
+        self.rx_hist = ((self.rx_hist << 1) | raw_rx_in) & 0x3
+
+        clk_in = (pins_in_sync >> self.clk_pin) & 1 if self.clk_pin < 19 else 0
+
+        rx_rising = (self.prev_rx_in == 0 and rx_in == 1)
+        rx_falling = (self.prev_rx_in == 1 and rx_in == 0)
+        clk_rising = (self.prev_clk_in == 0 and clk_in == 1)
+        clk_falling = (self.prev_clk_in == 1 and clk_in == 0)
+
+        if rx_rising or rx_falling:
+            self.ev_edge = True
+
+        # Handle armed asynchronous RX waiting for start edge
+        if self.armed:
+            self._drive_idle()
+            triggered = (
+                (self.rx_start_edge == RX_START_FALLING and rx_falling)
+                or (self.rx_start_edge == RX_START_RISING and rx_rising)
+            )
+            self.prev_rx_in = rx_in
+            self.prev_clk_in = clk_in
+            if triggered:
+                self.armed = False
+                self.active = True
+                self.bit_idx = 0
+                self.sampled_this_bit = False
+                if self.rx_pwm_mode:
+                    self.in_pulse = True
+                    self.timer = 1
+                else:
+                    self.timer = 0
+            return self._pack_drives()
+
+        if not self.active:
+            self._drive_idle()
+            self.prev_rx_in = rx_in
+            self.prev_clk_in = clk_in
+            return self._pack_drives()
+
+        # --- PWM / 1-WIRE RX PULSE-WIDTH DECODER ---
+        if self.mode in (WC_RX, WC_RX_MATCH) and self.rx_pwm_mode:
+            self.out_data = 0
+            self.oe_data = 0
+            self.oe_clk = 0
+            idle_lvl = self.idle_out & 1
+            if not self.in_pulse:
+                if rx_in != idle_lvl and self.prev_rx_in == idle_lvl:
+                    self.in_pulse = True
+                    self.timer = 1
+            else:
+                if rx_in == idle_lvl or self.timer >= self.period:
+                    long_pulse = self.timer >= self.sample_offset
+                    decoded = (1 if long_pulse else 0) ^ (1 if self.rx_pwm_inv else 0)
+                    self._record_rx_bit(decoded)
+                    self.in_pulse = False
+                    self._advance_bit_index(0)
+                else:
+                    self.timer += 1
+
+            self.prev_rx_in = rx_in
+            self.prev_clk_in = clk_in
+            return self._pack_drives()
+
+        # --- EXTERNAL CLOCK MODES (SPI Target / PS2) ---
+        if self.clk_src in (CLK_EXT_RISING, CLK_EXT_FALLING):
+            sample_edge = clk_rising if self.clk_src == CLK_EXT_RISING else clk_falling
+            shift_edge = clk_falling if self.clk_src == CLK_EXT_RISING else clk_rising
+
+            raw_bit, _ = self._current_tx_bit()
+            line_val = self._eval_lut(raw_bit, 0)
+            if self.mode in (WC_TX, WC_DUPLEX, WC_TX_MIMIC):
+                self._set_data_drive(line_val)
+            else:
+                self.oe_data = 0
+            self.oe_clk = 0
+
+            if self.cpha == 0:
+                if sample_edge:
+                    if self.mode in (WC_RX, WC_DUPLEX, WC_RX_MATCH):
+                        self._record_rx_bit(rx_in)
+                    self.sampled_this_bit = True
+                elif shift_edge and self.sampled_this_bit:
+                    self._advance_bit_index(line_val)
+                if self.sampled_this_bit and self.bit_idx == self.frame_len - 1 and self.mode in (WC_RX, WC_RX_MATCH):
+                    self._advance_bit_index(line_val)
+            else:
+                if sample_edge:
+                    if self.mode in (WC_RX, WC_DUPLEX, WC_RX_MATCH):
+                        self._record_rx_bit(rx_in)
+                    self._advance_bit_index(line_val)
+
+            self.prev_rx_in = rx_in
+            self.prev_clk_in = clk_in
+            return self._pack_drives()
+
+        # --- INTERNAL TIMER MODES (UART, SPI Master, I2C Master, WS2812, Manchester, 1-Wire) ---
+        raw_bit, eff_period = self._current_tx_bit()
+        split = self.t_split1 if raw_bit else self.t_split0
+        phase = 1 if self.timer >= split else 0
+        line_val = self._eval_lut(raw_bit, phase)
+
+        if self.mode in (WC_TX, WC_DUPLEX, WC_TX_MIMIC):
+            self._set_data_drive(line_val)
+        else:
+            self.out_data = 0
+            self.oe_data = 0
+
+        clk_want = (self.clk_idle ^ phase) & 1
+        if self.clk_pin != PIN_NONE:
+            self._set_clk_drive(clk_want)
+        else:
+            self.oe_clk = 0
+
+        stalled = False
+        if self.clk_src == CLK_INTERNAL_STRETCH and self.clk_pin != PIN_NONE and self.clk_open_drain:
+            if clk_want == 1:
+                if self.stretch_wait_cnt < 3:
+                    self.stretch_wait_cnt += 1
+                elif clk_in == 0:
+                    stalled = True
+            else:
+                self.stretch_wait_cnt = 0
+
+        if not stalled and self.mode in (WC_RX, WC_DUPLEX, WC_RX_MATCH):
+            if not self.sampled_this_bit and self.timer >= self.sample_offset:
+                self._record_rx_bit(rx_in)
+                self.sampled_this_bit = True
+
+        if not stalled:
+            self.timer += 1
+            if self.timer >= eff_period:
+                self._advance_bit_index(line_val)
+
+        self.prev_rx_in = rx_in
+        self.prev_clk_in = clk_in
+        return self._pack_drives()
+
+    def _pack_drives(self) -> Dict[int, Tuple[int, int]]:
+        """Return {pin_idx: (out_val, oe)} for every pin currently owned by this WireCell."""
+        drives: Dict[int, Tuple[int, int]] = {}
+        owns_data = (
+            self.data_pin != PIN_NONE
+            and (self.active or self.drive_when_idle)
+            and self.mode in (WC_TX, WC_DUPLEX, WC_TX_MIMIC)
+        )
+        owns_clk = (
+            self.clk_pin != PIN_NONE
+            and (self.active or self.drive_when_idle)
+            and self.clk_src in (CLK_INTERNAL, CLK_INTERNAL_STRETCH)
+        )
+        if owns_data:
+            drives[self.data_pin] = (self.out_data, self.oe_data)
+        if owns_clk:
+            drives[self.clk_pin] = (self.out_clk, self.oe_clk)
+        return drives

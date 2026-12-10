@@ -1,0 +1,59 @@
+# Tiny Tapeout project information
+project:
+  title:        "ISCPE-32: In-Situ Self-Configuring Spatial Protocol Emulator"
+  author:       "Luis Gonzalez"
+  discord:      ""
+  description:  "32-bit SRAM-backed Micro-FSM + 4 Spatial Wire Cells + Hardware LEARN engine + nibble-serial CRC for unforeseen protocols"
+  language:     "Verilog"
+  clock_hz:     50000000
+
+  # Maximum Jane Street Protocol Emulator allocation: 8x4 tiles on IHP CMOS5L
+  tiles: "8x4"
+
+  # Top module name must start with "tt_um_"
+  top_module:  "tt_um_lurayd_iscpe32"
+
+  # Source files in ./src (blackbox *_bb.v is provided via src/config.json)
+  source_files:
+    - "project.v"
+    - "iscpe_sram.v"
+    - "iscpe_fifo.v"
+    - "iscpe_crc.v"
+    - "iscpe_wire_cell.v"
+    - "iscpe_learn.v"
+    - "iscpe_micro_fsm.v"
+    - "iscpe_host_spi.v"
+
+pinout:
+  # Dedicated inputs
+  ui[0]: "SPI_SCK"
+  ui[1]: "SPI_MOSI"
+  ui[2]: "SPI_CS_N"
+  ui[3]: "P8"
+  ui[4]: "P9"
+  ui[5]: "P10"
+  ui[6]: "P11"
+  ui[7]: "P12"
+
+  # Dedicated outputs
+  uo[0]: "SPI_MISO"
+  uo[1]: "HOST_IRQ"
+  uo[2]: "P13"
+  uo[3]: "P14"
+  uo[4]: "P15"
+  uo[5]: "P16"
+  uo[6]: "P17"
+  uo[7]: "P18"
+
+  # Bidirectional protocol pins
+  uio[0]: "P0"
+  uio[1]: "P1"
+  uio[2]: "P2"
+  uio[3]: "P3"
+  uio[4]: "P4"
+  uio[5]: "P5"
+  uio[6]: "P6"
+  uio[7]: "P7"
+
+# Do not change!
+yaml_version: 6
