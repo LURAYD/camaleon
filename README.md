@@ -1,6 +1,6 @@
-# ISCPE-32: In-Situ Self-Configuring Spatial Protocol Emulator
+# Camaleón: Self-Configuring Spatial Protocol Emulator
 
-**Target:** Jane Street Protocol Emulator ASIC Competition — Tiny Tapeout `ttihp27a` (`ihp-sg13cmos5l`, `8×4` tiles, `tt_um_lurayd_iscpe32`, 50 MHz).
+**Target:** Jane Street Protocol Emulator ASIC Competition — Tiny Tapeout `ttihp27a` (`ihp-sg13cmos5l`, `8×4` tiles, `tt_um_lurayd_camaleon`, 50 MHz).
 
 ## Architecture Overview
 - **4 Spatial Wire Cells (`WC0`–`WC3`):** `WC0/1` (32-bit + `FUZZ`) and `WC2/3` (16-bit) with universal `LUT4` line coder (NRZ, NRZI, Manchester 802.3, PWM, 1-Wire), dual-split timer (`T_SPLIT0`/`T_SPLIT1`), open-drain & clock stretching (`CLK_INTERNAL_STRETCH`), 3-FF RX majority filter (`rx_maj_en`), PWM/1-Wire pulse-width RX decoder (`rx_pwm_mode`), and on-the-fly `STATIC_MASK`/`STATIC_VAL` extraction & mismatch counting (`mismatch_cnt`).

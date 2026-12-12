@@ -1,10 +1,10 @@
-# ISCPE-32: In-Situ Self-Configuring Spatial Protocol Emulator
+# Camaleón: Self-Configuring Spatial Protocol Emulator
 
 ## How it works
 
-**ISCPE-32** is a programmable, self-configuring protocol emulator ASIC targeting the Jane Street Protocol Emulator ASIC Competition on Tiny Tapeout (`ihp-sg13cmos5l`, 8×4 tiles, 50 MHz).
+**Camaleón** is a programmable, self-configuring protocol emulator ASIC targeting the Jane Street Protocol Emulator ASIC Competition on Tiny Tapeout (`ihp-sg13cmos5l`, 8×4 tiles, 50 MHz).
 
-Instead of bit-banging every edge in a conventional CPU or hardcoding fixed peripherals, ISCPE-32 combines three layers:
+Instead of bit-banging every edge in a conventional CPU or hardcoding fixed peripherals, Camaleón combines three layers:
 
 1. **4 Spatial Wire Cells (`WC0`–`WC3`):** Parallel 1-bit physical waveform engines (`WC0`/`WC1` 32-bit with `FUZZ`, `WC2`/`WC3` 16-bit) featuring a `LUT4` universal line coder (NRZ, NRZI, Manchester IEEE 802.3, PWM, 1-Wire), dual-split timing (`T_SPLIT0`, `T_SPLIT1`), native open-drain & clock stretching (`WAIT_RELEASE`), 3-FF RX majority noise filtering, PWM/1-Wire pulse-width RX decoding, and on-the-fly `STATIC_MASK`/`STATIC_VAL` payload extraction & mismatch scoring.
 2. **Hardware `LEARN` Engine:** Observes an unknown serial wire (and optional secondary response pin), rejects EMI glitches with a 3-FF hysteresis deglitcher, infers bit period `T_MIN` via a 4-bin ±12.5% pulse-width histogram, separates fixed framing bits from variable payload via `ACC_AND`/`ACC_OR`, measures response latency `RESP_DELAY`, and self-configures a Wire Cell in 1 clock cycle (`APPLY_LEARN`).

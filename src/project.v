@@ -1,12 +1,12 @@
 /*
- * Top-level Tiny Tapeout module: tt_um_lurayd_iscpe32
+ * Top-level Tiny Tapeout module: tt_um_lurayd_camaleon
  * Target: IHP 130nm CMOS5L (ihp-sg13cmos5l), 8x4 tiles, 50 MHz.
  * SPDX-License-Identifier: Apache-2.0
  */
 
 `default_nettype none
 
-module tt_um_lurayd_iscpe32 (
+module tt_um_lurayd_camaleon (
     input  wire [7:0] ui_in,    // [0]=SPI_SCK, [1]=SPI_MOSI, [2]=SPI_CS_N, [7:3]=P8..P12
     output wire [7:0] uo_out,   // [0]=SPI_MISO, [1]=HOST_IRQ, [7:2]=P13..P18
     input  wire [7:0] uio_in,   // P0..P7 in

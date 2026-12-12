@@ -1,4 +1,4 @@
-"""Frozen 32-bit binary ISA, CSR map, and two-pass assembler/disassembler for ISCPE-32.
+"""Frozen 32-bit binary ISA, CSR map, and two-pass assembler/disassembler for Camaleon.
 
 Instruction word layout (32 bits):
   [31:27] opcode (5 bits)

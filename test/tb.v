@@ -22,7 +22,7 @@ module tb ();
   wire VGND = 1'b0;
 `endif
 
-  tt_um_lurayd_iscpe32 user_project (
+  tt_um_lurayd_camaleon user_project (
 `ifdef GL_TEST
       .VPWR(VPWR),
       .VGND(VGND),

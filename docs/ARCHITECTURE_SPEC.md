@@ -1,6 +1,6 @@
-# Arquitectura Congelada — ISCPE-32: Self-Configuring Spatial Wire-Cell Protocol Emulator
+# Arquitectura Congelada — Camaleón: Self-Configuring Spatial Wire-Cell Protocol Emulator
 
-**Target:** Jane Street Protocol Emulator ASIC Competition (Tiny Tapeout `ttihp27a`, IHP 130 nm CMOS5L `ihp-sg13cmos5l`, `8×4` tiles, `tt_um_lurayd_iscpe32`, 100 % `posedge` a 50 MHz).
+**Target:** Jane Street Protocol Emulator ASIC Competition (Tiny Tapeout `ttihp27a`, IHP 130 nm CMOS5L `ihp-sg13cmos5l`, `8×4` tiles, `tt_um_lurayd_camaleon`, 100 % `posedge` a 50 MHz).
 
 ## 1. Visión General (3 Capas)
 

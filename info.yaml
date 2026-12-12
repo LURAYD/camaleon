@@ -1,6 +1,6 @@
 # Tiny Tapeout project information
 project:
-  title:        "ISCPE-32: In-Situ Self-Configuring Spatial Protocol Emulator"
+  title:        "Camaleon: Self-Configuring Spatial Protocol Emulator"
   author:       "Luis Gonzalez"
   discord:      ""
   description:  "32-bit SRAM-backed Micro-FSM + 4 Spatial Wire Cells + Hardware LEARN engine + nibble-serial CRC for unforeseen protocols"
@@ -11,7 +11,7 @@ project:
   tiles: "8x4"
 
   # Top module name must start with "tt_um_"
-  top_module:  "tt_um_lurayd_iscpe32"
+  top_module:  "tt_um_lurayd_camaleon"
 
   # Source files in ./src (blackbox *_bb.v is provided via src/config.json)
   source_files:

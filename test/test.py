@@ -1,4 +1,4 @@
-"""End-to-end cocotb RTL verification for tt_um_lurayd_iscpe32 (50 MHz).
+"""End-to-end cocotb RTL verification for tt_um_lurayd_camaleon (50 MHz).
 
 Loads compiled 32-bit firmware into the IHP 512x32 SRAM via the Host SPI Slave
 (ui_in[2:0], uo_out[0]) and verifies all protocol suites against the Verilog RTL.
