@@ -26,7 +26,7 @@ jobs:
           cd test
           make clean
           make
-          python3 -m cocotb_tools.check_results results.xml
+          python3 -c "import xml.etree.ElementTree as ET, sys; r=ET.parse('results.xml').getroot(); errs=sum(int(t.attrib.get('failures',0))+int(t.attrib.get('errors',0)) for t in r.iter('testsuite')); tests=sum(int(t.attrib.get('tests',0)) for t in r.iter('testsuite')); print(f'cocotb: {tests} tests, {errs} failures/errors'); sys.exit(1 if tests==0 or errs>0 else 0)"
 
       - name: Upload test results
         if: always()

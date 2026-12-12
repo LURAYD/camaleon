@@ -128,6 +128,8 @@ module iscpe_learn (
     found_empty = 1'b0;
     found_worst = 1'b0;
     worst_w     = 16'd0;
+    tol_i       = 16'd0;
+    diff_i      = 16'd0;
 
     for (hi = 0; hi < 4; hi = hi + 1) begin
       if (!found_match && (bin_c[hi] > 4'd0)) begin

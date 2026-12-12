@@ -73,6 +73,8 @@ module iscpe_crc (
     next_crc = crc_reg;
     next_buf = feed_buf;
     step_n   = (bits_left >= 6'd4) ? 3'd4 : bits_left[2:0];
+    in_bit   = 1'b0;
+    msb      = 1'b0;
     for (k = 0; k < 4; k = k + 1) begin
       if (k[2:0] < step_n) begin
         if (ref_in) begin
