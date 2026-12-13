@@ -1,5 +1,5 @@
 /*
- * Top-level Tiny Tapeout module: tt_um_lurayd_camaleon
+ * Top-level Tiny Tapeout module: tt_um_lurayd_camaleon (Camaleon v2)
  * Target: IHP 130nm CMOS5L (ihp-sg13cmos5l), 8x4 tiles, 50 MHz.
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -17,23 +17,21 @@ module tt_um_lurayd_camaleon (
     input  wire       rst_n
 );
 
-  wire _unused = &{ena, fifo3_full, wc_ev_err, wc_ev_match[3:2], wc_ev_edge[3:2], pad_oe[18:8], pad_out[12:8], 1'b0};
-
-  // 2-FF input synchronizers for 19 protocol pins:
-  // [7:0]=uio_in, [12:8]=ui_in[7:3], [18:13]=6'b111111 (output-only pad readback)
-  reg [18:0] sync1;
-  reg [18:0] sync2;
-  wire [18:0] pins_raw = {6'b111111, ui_in[7:3], uio_in};
-
   // Registered pad outputs for P0..P7 and P13..P18
   reg [18:0] pad_out;
   reg [18:0] pad_oe;
+
+  // 2-FF input synchronizers for 19 protocol pins:
+  // [7:0]=uio_in, [12:8]=ui_in[7:3], [18:13]=pad_out[18:13] (internal loopback readback)
+  reg [18:0] sync1;
+  reg [18:0] sync2;
+  wire [18:0] pins_raw = {pad_out[18:13], ui_in[7:3], uio_in};
 
   // Host SPI <-> System signals
   wire        spi_miso;
   wire        fsm_run;
   wire        fsm_start_pulse;
-  wire        soft_rst_fifos;
+  wire        soft_rst_all;
   wire        irq_en;
   wire        fsm_halted;
   wire [ 8:0] fsm_pc;
@@ -66,7 +64,7 @@ module tt_um_lurayd_camaleon (
   wire        fifo0_push_spi, fifo0_pop_fsm, fifo0_empty, fifo0_full;
   wire [31:0] fifo0_din_spi, fifo0_dout;
   iscpe_fifo #(.DEPTH(8), .WIDTH(32), .ADDR_W(3)) u_fifo0 (
-      .clk(clk), .rst_n(rst_n), .soft_rst(soft_rst_fifos),
+      .clk(clk), .rst_n(rst_n), .soft_rst(soft_rst_all),
       .push(fifo0_push_spi), .din(fifo0_din_spi),
       .pop(fifo0_pop_fsm), .dout(fifo0_dout),
       .empty(fifo0_empty), .full(fifo0_full)
@@ -75,7 +73,7 @@ module tt_um_lurayd_camaleon (
   wire        fifo1_push_fsm, fifo1_pop_spi, fifo1_empty, fifo1_full;
   wire [31:0] fifo1_din_fsm, fifo1_dout;
   iscpe_fifo #(.DEPTH(8), .WIDTH(32), .ADDR_W(3)) u_fifo1 (
-      .clk(clk), .rst_n(rst_n), .soft_rst(soft_rst_fifos),
+      .clk(clk), .rst_n(rst_n), .soft_rst(soft_rst_all),
       .push(fifo1_push_fsm), .din(fifo1_din_fsm),
       .pop(fifo1_pop_spi), .dout(fifo1_dout),
       .empty(fifo1_empty), .full(fifo1_full)
@@ -84,7 +82,7 @@ module tt_um_lurayd_camaleon (
   wire        fifo2_push_fsm, fifo2_pop_spi, fifo2_empty, fifo2_full;
   wire [31:0] fifo2_din_fsm, fifo2_dout;
   iscpe_fifo #(.DEPTH(8), .WIDTH(32), .ADDR_W(3)) u_fifo2 (
-      .clk(clk), .rst_n(rst_n), .soft_rst(soft_rst_fifos),
+      .clk(clk), .rst_n(rst_n), .soft_rst(soft_rst_all),
       .push(fifo2_push_fsm), .din(fifo2_din_fsm),
       .pop(fifo2_pop_spi), .dout(fifo2_dout),
       .empty(fifo2_empty), .full(fifo2_full)
@@ -93,7 +91,7 @@ module tt_um_lurayd_camaleon (
   wire        fifo3_push_spi, fifo3_pop_fsm, fifo3_empty, fifo3_full;
   wire [31:0] fifo3_din_spi, fifo3_dout;
   iscpe_fifo #(.DEPTH(4), .WIDTH(32), .ADDR_W(2)) u_fifo3 (
-      .clk(clk), .rst_n(rst_n), .soft_rst(soft_rst_fifos),
+      .clk(clk), .rst_n(rst_n), .soft_rst(soft_rst_all),
       .push(fifo3_push_spi), .din(fifo3_din_spi),
       .pop(fifo3_pop_fsm), .dout(fifo3_dout),
       .empty(fifo3_empty), .full(fifo3_full)
@@ -107,6 +105,7 @@ module tt_um_lurayd_camaleon (
   wire        csr_full32;
   wire [15:0] csr_imm16;
   wire [31:0] csr_wdata32;
+  wire [15:0] csr_cfg16 = csr_full32 ? csr_wdata32[15:0] : csr_imm16;
 
   // CRC
   wire        crc_feed_start;
@@ -118,6 +117,7 @@ module tt_um_lurayd_camaleon (
   iscpe_crc u_crc (
       .clk        (clk),
       .rst_n      (rst_n),
+      .soft_rst   (soft_rst_all),
       .csr_wr     (csr_wr && (csr_unit == 3'd5)),
       .csr_id     (csr_id[1:0]),
       .csr_hi     (csr_hi),
@@ -142,28 +142,29 @@ module tt_um_lurayd_camaleon (
   wire [31:0] learn_static_mask, learn_static_val;
 
   iscpe_learn u_learn (
-      .clk          (clk),
-      .rst_n        (rst_n),
-      .pins_in_sync (sync2),
-      .csr_wr       (csr_wr && (csr_unit == 3'd4)),
-      .csr_id       (csr_id[2:0]),
-      .csr_imm16    (csr_imm16),
-      .start_learn  (start_learn),
-      .start_pin1   (learn_pin1),
-      .start_pin2   (learn_pin2),
-      .start_nframes(learn_nframes),
+      .clk           (clk),
+      .rst_n         (rst_n),
+      .soft_rst      (soft_rst_all),
+      .pins_in_sync  (sync2),
+      .csr_wr        (csr_wr && (csr_unit == 3'd4)),
+      .csr_id        (csr_id[2:0]),
+      .csr_imm16     (csr_cfg16),
+      .start_learn   (start_learn),
+      .start_pin1    (learn_pin1),
+      .start_pin2    (learn_pin2),
+      .start_nframes (learn_nframes),
       .learn_done_lvl(learn_done_lvl),
-      .ev_learn_done(ev_learn_done),
-      .t_min        (learn_t_min),
-      .idle_lvl     (learn_idle_lvl),
-      .learned_len  (learn_len),
-      .static_mask  (learn_static_mask),
-      .static_val   (learn_static_val),
-      .resp_delay   (learn_resp_delay)
+      .ev_learn_done (ev_learn_done),
+      .t_min         (learn_t_min),
+      .idle_lvl      (learn_idle_lvl),
+      .learned_len   (learn_len),
+      .static_mask   (learn_static_mask),
+      .static_val    (learn_static_val),
+      .resp_delay    (learn_resp_delay)
   );
 
-  // 4 Spatial Wire Cells (WC0/1: 32b+FUZZ, WC2/3: 16b)
-  wire [ 3:0] wc_start_mask, wc_stop_mask, wc_load_mask, apply_learn_mask;
+  // 4 Spatial Wire Cells (WC0/1: 32b+FUZZ+SHADOW, WC2/3: 16b)
+  wire [ 3:0] wc_start_mask, wc_stop_mask, wc_load_mask, apply_learn_mask, wc_shadow_full;
   wire [31:0] wc_load_data;
   wire [ 4:0] apply_tx_pin;
   wire [ 2:0] apply_mode;
@@ -177,17 +178,77 @@ module tt_um_lurayd_camaleon (
   wire [ 5:0] wc_err    [0:3];
   wire [ 3:0] wc_match_ok, wc_ev_done, wc_ev_match, wc_ev_err, wc_ev_edge;
 
+  // 0.0 ns Jitter Pure-Hardware Autonomous Reflex Transponder (UNIT_REFLEX: WC0 -> WC1)
+  reg        reflex_en;
+  reg        reflex_on_match;
+  reg        reflex_fwd_pay;
+  reg [15:0] reflex_delay;
+  reg        reflex_pending;
+  reg [15:0] reflex_timer;
+  reg [31:0] reflex_latched_pay;
+
+  wire        reflex_ev      = reflex_on_match ? wc_ev_match[0] : wc_ev_done[0];
+  wire        reflex_trig    = reflex_en && reflex_ev;
+  wire        reflex_fire    = (reflex_trig && (reflex_delay == 16'd0)) ||
+                               (!reflex_trig && reflex_pending && (reflex_timer <= 16'd1));
+  wire [31:0] reflex_pay_mux = reflex_trig ? wc_rx_pay[0] : reflex_latched_pay;
+
+  always @(posedge clk) begin
+    if (!rst_n || soft_rst_all) begin
+      reflex_en          <= 1'b0;
+      reflex_on_match    <= 1'b1;
+      reflex_fwd_pay     <= 1'b0;
+      reflex_delay       <= 16'd0;
+      reflex_pending     <= 1'b0;
+      reflex_timer       <= 16'd0;
+      reflex_latched_pay <= 32'd0;
+    end else if (csr_wr && (csr_unit == 3'd6)) begin
+      if (csr_id[0] == 1'b0) begin
+        reflex_en       <= csr_cfg16[0];
+        reflex_on_match <= csr_cfg16[1];
+        reflex_fwd_pay  <= csr_cfg16[2];
+        reflex_pending  <= 1'b0;
+        reflex_timer    <= 16'd0;
+      end else begin
+        reflex_delay <= csr_cfg16;
+      end
+    end else if (reflex_trig) begin
+      if (reflex_delay == 16'd0) begin
+        reflex_pending <= 1'b0;
+      end else begin
+        reflex_pending     <= 1'b1;
+        reflex_timer       <= reflex_delay;
+        reflex_latched_pay <= wc_rx_pay[0];
+      end
+    end else if (reflex_pending) begin
+      if (reflex_timer <= 16'd1) begin
+        reflex_pending <= 1'b0;
+        reflex_timer   <= 16'd0;
+      end else begin
+        reflex_timer <= reflex_timer - 16'd1;
+      end
+    end
+  end
+
   genvar g;
   generate
     for (g = 0; g < 4; g = g + 1) begin : gen_wc
-      localparam W_MAX_BITS = (g < 2) ? 32 : 16;
-      localparam W_HAS_FUZZ = (g < 2) ? 1  : 0;
+      localparam W_MAX_BITS   = (g < 2) ? 32 : 16;
+      localparam W_HAS_FUZZ   = (g < 2) ? 1  : 0;
+      localparam W_HAS_SHADOW = (g < 2) ? 1  : 0;
+
+      wire        wc_g_start = (g == 1) ? (wc_start_mask[1] || reflex_fire) : wc_start_mask[g];
+      wire        wc_g_load  = (g == 1) ? (wc_load_mask[1]  || (reflex_fire && reflex_fwd_pay)) : wc_load_mask[g];
+      wire [31:0] wc_g_ldata = ((g == 1) && reflex_fire && reflex_fwd_pay) ? reflex_pay_mux : wc_load_data;
+
       iscpe_wire_cell #(
-          .MAX_BITS(W_MAX_BITS),
-          .HAS_FUZZ(W_HAS_FUZZ)
+          .MAX_BITS  (W_MAX_BITS),
+          .HAS_FUZZ  (W_HAS_FUZZ),
+          .HAS_SHADOW(W_HAS_SHADOW)
       ) u_wc (
           .clk              (clk),
           .rst_n            (rst_n),
+          .soft_rst         (soft_rst_all),
           .pins_in_sync     (sync2),
           .csr_wr           (csr_wr && (csr_unit == g[2:0])),
           .csr_id           (csr_id[4:0]),
@@ -203,10 +264,11 @@ module tt_um_lurayd_camaleon (
           .learn_idle_lvl   (learn_idle_lvl),
           .learn_static_val (learn_static_val),
           .learn_static_mask(learn_static_mask),
-          .cmd_start        (wc_start_mask[g]),
+          .cmd_start        (wc_g_start),
           .cmd_stop         (wc_stop_mask[g]),
-          .load_tx          (wc_load_mask[g]),
-          .load_tx_data     (wc_load_data),
+          .load_tx          (wc_g_load),
+          .load_tx_data     (wc_g_ldata),
+          .shadow_full      (wc_shadow_full[g]),
           .owns_data        (wc_owns_data[g]),
           .out_data_pin     (wc_data_pin[g]),
           .out_data         (wc_out_data[g]),
@@ -244,113 +306,117 @@ module tt_um_lurayd_camaleon (
   wire [18:0] pin_out_ovr, pin_oe_ovr;
 
   iscpe_micro_fsm u_fsm (
-      .clk            (clk),
-      .rst_n          (rst_n),
-      .host_run       (fsm_run),
+      .clk             (clk),
+      .rst_n           (rst_n),
+      .soft_rst        (soft_rst_all),
+      .host_run        (fsm_run),
       .host_start_pulse(fsm_start_pulse),
-      .halted         (fsm_halted),
-      .pc             (fsm_pc),
-      .sram_addr      (fsm_sram_addr),
-      .sram_ren       (fsm_sram_ren),
-      .sram_rdata     (sram_rdata),
-      .pins_in_sync   (sync2),
-      .ev_bits        (ev_bits),
-      .pin_out_ovr    (pin_out_ovr),
-      .pin_oe_ovr     (pin_oe_ovr),
-      .csr_wr         (csr_wr),
-      .csr_unit       (csr_unit),
-      .csr_id         (csr_id),
-      .csr_hi         (csr_hi),
-      .csr_full32     (csr_full32),
-      .csr_imm16      (csr_imm16),
-      .csr_wdata32    (csr_wdata32),
-      .wc_start_mask  (wc_start_mask),
-      .wc_stop_mask   (wc_stop_mask),
-      .wc_load_mask   (wc_load_mask),
-      .wc_load_data   (wc_load_data),
+      .halted          (fsm_halted),
+      .pc              (fsm_pc),
+      .sram_addr       (fsm_sram_addr),
+      .sram_ren        (fsm_sram_ren),
+      .sram_rdata      (sram_rdata),
+      .pins_in_sync    (sync2),
+      .ev_bits         (ev_bits),
+      .pin_out_ovr     (pin_out_ovr),
+      .pin_oe_ovr      (pin_oe_ovr),
+      .csr_wr          (csr_wr),
+      .csr_unit        (csr_unit),
+      .csr_id          (csr_id),
+      .csr_hi          (csr_hi),
+      .csr_full32      (csr_full32),
+      .csr_imm16       (csr_imm16),
+      .csr_wdata32     (csr_wdata32),
+      .wc_shadow_full  (wc_shadow_full),
+      .wc_start_mask   (wc_start_mask),
+      .wc_stop_mask    (wc_stop_mask),
+      .wc_load_mask    (wc_load_mask),
+      .wc_load_data    (wc_load_data),
       .wc0_payload(wc_rx_pay[0]), .wc0_raw(wc_rx_raw[0]), .wc0_match(wc_match_ok[0]), .wc0_err(wc_err[0]),
       .wc1_payload(wc_rx_pay[1]), .wc1_raw(wc_rx_raw[1]), .wc1_match(wc_match_ok[1]), .wc1_err(wc_err[1]),
       .wc2_payload(wc_rx_pay[2]), .wc2_raw(wc_rx_raw[2]), .wc2_match(wc_match_ok[2]), .wc2_err(wc_err[2]),
       .wc3_payload(wc_rx_pay[3]), .wc3_raw(wc_rx_raw[3]), .wc3_match(wc_match_ok[3]), .wc3_err(wc_err[3]),
-      .start_learn    (start_learn),
-      .learn_pin1     (learn_pin1),
-      .learn_pin2     (learn_pin2),
-      .learn_nframes  (learn_nframes),
+      .start_learn     (start_learn),
+      .learn_pin1      (learn_pin1),
+      .learn_pin2      (learn_pin2),
+      .learn_nframes   (learn_nframes),
       .apply_learn_mask(apply_learn_mask),
-      .apply_tx_pin   (apply_tx_pin),
-      .apply_mode     (apply_mode),
+      .apply_tx_pin    (apply_tx_pin),
+      .apply_mode      (apply_mode),
       .learn_resp_delay(learn_resp_delay),
-      .crc_feed_start (crc_feed_start),
-      .crc_feed_data  (crc_feed_data),
-      .crc_feed_nbits (crc_feed_nbits),
-      .crc_busy       (crc_busy),
-      .crc_out        (crc_out),
-      .fifo0_dout     (fifo0_dout),
-      .fifo0_empty    (fifo0_empty),
-      .fifo0_pop      (fifo0_pop_fsm),
-      .fifo3_dout     (fifo3_dout),
-      .fifo3_empty    (fifo3_empty),
-      .fifo3_pop      (fifo3_pop_fsm),
-      .fifo1_full     (fifo1_full),
-      .fifo1_push     (fifo1_push_fsm),
-      .fifo1_din      (fifo1_din_fsm),
-      .fifo2_full     (fifo2_full),
-      .fifo2_push     (fifo2_push_fsm),
-      .fifo2_din      (fifo2_din_fsm)
+      .crc_feed_start  (crc_feed_start),
+      .crc_feed_data   (crc_feed_data),
+      .crc_feed_nbits  (crc_feed_nbits),
+      .crc_busy        (crc_busy),
+      .crc_out         (crc_out),
+      .fifo0_dout      (fifo0_dout),
+      .fifo0_empty     (fifo0_empty),
+      .fifo0_pop       (fifo0_pop_fsm),
+      .fifo3_dout      (fifo3_dout),
+      .fifo3_empty     (fifo3_empty),
+      .fifo3_pop       (fifo3_pop_fsm),
+      .fifo1_full      (fifo1_full),
+      .fifo1_push      (fifo1_push_fsm),
+      .fifo1_din       (fifo1_din_fsm),
+      .fifo2_full      (fifo2_full),
+      .fifo2_push      (fifo2_push_fsm),
+      .fifo2_din       (fifo2_din_fsm)
   );
 
   iscpe_host_spi u_spi (
-      .clk             (clk),
-      .rst_n           (rst_n),
-      .spi_sck         (ui_in[0]),
-      .spi_mosi        (ui_in[1]),
-      .spi_cs_n        (ui_in[2]),
-      .spi_miso        (spi_miso),
-      .fsm_run         (fsm_run),
-      .fsm_start_pulse (fsm_start_pulse),
-      .soft_rst_fifos  (soft_rst_fifos),
-      .irq_en          (irq_en),
-      .fsm_halted      (fsm_halted),
-      .fsm_pc          (fsm_pc),
-      .learn_done      (learn_done_lvl),
-      .fifo0_full      (fifo0_full),
-      .fifo1_empty     (fifo1_empty),
-      .fifo2_empty     (fifo2_empty),
-      .host_sram_wen   (host_sram_wen),
-      .host_sram_ren   (host_sram_ren),
-      .host_sram_addr  (host_sram_addr),
-      .host_sram_wdata (host_sram_wdata),
-      .sram_rdata      (sram_rdata),
-      .fifo0_push      (fifo0_push_spi),
-      .fifo0_din       (fifo0_din_spi),
-      .fifo3_push      (fifo3_push_spi),
-      .fifo3_din       (fifo3_din_spi),
-      .fifo1_pop       (fifo1_pop_spi),
-      .fifo1_dout      (fifo1_dout),
-      .fifo2_pop       (fifo2_pop_spi),
-      .fifo2_dout      (fifo2_dout),
-      .learn_t_min     (learn_t_min),
-      .learn_idle_lvl  (learn_idle_lvl),
-      .learn_len       (learn_len),
+      .clk              (clk),
+      .rst_n            (rst_n),
+      .spi_sck          (ui_in[0]),
+      .spi_mosi         (ui_in[1]),
+      .spi_cs_n         (ui_in[2]),
+      .spi_miso         (spi_miso),
+      .fsm_run          (fsm_run),
+      .fsm_start_pulse  (fsm_start_pulse),
+      .soft_rst_all     (soft_rst_all),
+      .irq_en           (irq_en),
+      .fsm_halted       (fsm_halted),
+      .fsm_pc           (fsm_pc),
+      .learn_done       (learn_done_lvl),
+      .fifo0_full       (fifo0_full),
+      .fifo1_empty      (fifo1_empty),
+      .fifo2_empty      (fifo2_empty),
+      .host_sram_wen    (host_sram_wen),
+      .host_sram_ren    (host_sram_ren),
+      .host_sram_addr   (host_sram_addr),
+      .host_sram_wdata  (host_sram_wdata),
+      .sram_rdata       (sram_rdata),
+      .fifo0_push       (fifo0_push_spi),
+      .fifo0_din        (fifo0_din_spi),
+      .fifo3_push       (fifo3_push_spi),
+      .fifo3_din        (fifo3_din_spi),
+      .fifo1_pop        (fifo1_pop_spi),
+      .fifo1_dout       (fifo1_dout),
+      .fifo2_pop        (fifo2_pop_spi),
+      .fifo2_dout       (fifo2_dout),
+      .learn_t_min      (learn_t_min),
+      .learn_idle_lvl   (learn_idle_lvl),
+      .learn_len        (learn_len),
       .learn_static_mask(learn_static_mask),
-      .learn_static_val(learn_static_val)
+      .learn_static_val (learn_static_val)
   );
 
-  // Pin ownership mux: FSM override overridden by active/idle-driving WireCells
+  // Flat parallel per-pin ownership mux (constant index comparators per pin)
   reg [18:0] next_out;
   reg [18:0] next_oe;
-  integer wci;
+  integer p, wci;
   always @(*) begin
-    next_out = pin_out_ovr;
-    next_oe  = pin_oe_ovr;
-    for (wci = 0; wci < 4; wci = wci + 1) begin
-      if (wc_owns_data[wci] && (wc_data_pin[wci] < 5'd19)) begin
-        next_out[wc_data_pin[wci]] = wc_out_data[wci];
-        next_oe[wc_data_pin[wci]]  = wc_oe_data[wci];
-      end
-      if (wc_owns_clk[wci] && (wc_clk_pin[wci] < 5'd19)) begin
-        next_out[wc_clk_pin[wci]] = wc_out_clk[wci];
-        next_oe[wc_clk_pin[wci]]  = wc_oe_clk[wci];
+    for (p = 0; p < 19; p = p + 1) begin
+      next_out[p] = pin_out_ovr[p];
+      next_oe[p]  = pin_oe_ovr[p];
+      for (wci = 0; wci < 4; wci = wci + 1) begin
+        if (wc_owns_data[wci] && (wc_data_pin[wci] == p[4:0])) begin
+          next_out[p] = wc_out_data[wci];
+          next_oe[p]  = wc_oe_data[wci];
+        end
+        if (wc_owns_clk[wci] && (wc_clk_pin[wci] == p[4:0])) begin
+          next_out[p] = wc_out_clk[wci];
+          next_oe[p]  = wc_oe_clk[wci];
+        end
       end
     end
     next_oe[12:8]  = 5'b00000;
@@ -372,6 +438,7 @@ module tt_um_lurayd_camaleon (
   end
 
   wire host_irq = irq_en && (fsm_halted || !fifo1_empty || !fifo2_empty || learn_done_lvl);
+  wire _unused  = &{ena, fifo3_full, wc_ev_err, wc_ev_match[3:2], wc_ev_edge[3:2], pad_oe[18:8], pad_out[12:8], csr_id[5], 1'b0};
 
   assign uio_out = pad_out[7:0];
   assign uio_oe  = pad_oe[7:0];

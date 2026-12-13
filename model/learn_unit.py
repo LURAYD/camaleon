@@ -80,6 +80,35 @@ class LearnUnit:
     # 1-cycle event flag
     ev_learn_done: bool = False
 
+    def _eop_shift(self) -> int:
+        if self.eop_mult <= 2:
+            return 1
+        elif self.eop_mult <= 4:
+            return 2
+        elif self.eop_mult <= 8:
+            return 3
+        return 4
+
+    def full_reset(self) -> None:
+        self.pin_primary = 8
+        self.pin_secondary = PIN_NONE
+        self.glitch_min = 3
+        self.cal_edges_target = 16
+        self.cal_gap_threshold = 0
+        self.eop_mult = 4
+        self.target_frames = 4
+        self.trailing_idle_bits = 1
+        self.state = LEARN_IDLE
+        self.bins = [PulseBin() for _ in range(4)]
+        self.t_min = 0
+        self.idle_lvl = 1
+        self.learned_len = 0
+        self.acc_and = 0xFFFFFFFF
+        self.acc_or = 0x00000000
+        self.resp_delay = 0
+        self.frames_captured = 0
+        self.ev_learn_done = False
+
     @property
     def static_mask(self) -> int:
         if self.learned_len == 0:
@@ -219,7 +248,7 @@ class LearnUnit:
                 # Check if we have enough pulses AND we are currently in an inter-frame idle gap
                 cand = self._best_t_min()
                 if cand > 0 and self.valid_pulses >= self.cal_edges_target:
-                    gap = self.cal_gap_threshold if self.cal_gap_threshold > 0 else cand * self.eop_mult
+                    gap = self.cal_gap_threshold if self.cal_gap_threshold > 0 else (cand << self._eop_shift())
                     if self.pulse_timer >= gap:
                         self.t_min = cand
                         self.idle_lvl = sig  # Line is resting at idle_lvl right now!
@@ -264,7 +293,7 @@ class LearnUnit:
                     self.sample_timer = 0
 
                 # End of frame if quiet for eop_mult * t_min (and back at idle_lvl) or 32 bits reached
-                if (sig == self.idle_lvl and self.since_edge >= self.eop_mult * self.t_min) or self.bit_idx >= 32:
+                if (sig == self.idle_lvl and self.since_edge >= (self.t_min << self._eop_shift())) or self.bit_idx >= 32:
                     self.in_frame = False
                     self._apply_frame()
 
@@ -292,4 +321,6 @@ class LearnUnit:
         wc.static_val = self.static_val
         wc.static_mask = self.static_mask
         wc.err_tol = 0
+        wc.rx_pwm_mode = False
+        wc.rx_enc = 0
         wc.reset()

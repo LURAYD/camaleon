@@ -1,6 +1,19 @@
-"""Generic programmable 1-to-32-bit nibble-serial (4 bits/cycle) CRC / LFSR engine."""
+"""Generic programmable 1-to-32-bit nibble-serial (4 bits/cycle) MSB-aligned CRC / LFSR engine.
+
+Uses MSB-aligned internal representation (aligned to bit 31):
+- Zero variable bit-select muxes inside the 4-bit nibble step (`msb = reg_aligned[31]`).
+- Zero-gate wire permutation (`rev32`) for `ref_out == True`.
+"""
 
 from dataclasses import dataclass
+
+
+def _rev32(x: int) -> int:
+    r = 0
+    for i in range(32):
+        if (x >> i) & 1:
+            r |= 1 << (31 - i)
+    return r
 
 
 @dataclass
@@ -11,7 +24,7 @@ class CrcUnit:
     ref_in: bool = False
     ref_out: bool = False
     xor_out: int = 0x0000
-    reg: int = 0xFFFF
+    reg_al: int = 0xFFFF0000  # MSB-aligned to bit 31
 
     # Nibble-serial feeder state (4 bits/cycle)
     busy: bool = False
@@ -20,6 +33,18 @@ class CrcUnit:
 
     def _mask(self) -> int:
         return (1 << self.width) - 1
+
+    def _sh_up(self) -> int:
+        return 32 - self.width
+
+    def full_reset(self) -> None:
+        self.width = 16
+        self.poly = 0x1021
+        self.init = 0xFFFF
+        self.ref_in = False
+        self.ref_out = False
+        self.xor_out = 0x0000
+        self.reset()
 
     def configure(
         self,
@@ -39,17 +64,18 @@ class CrcUnit:
         self.reset()
 
     def reset(self) -> None:
-        self.reg = self.init & self._mask()
+        self.reg_al = ((self.init & self._mask()) << self._sh_up()) & 0xFFFFFFFF
         self.busy = False
         self.bits_left = 0
         self.feed_buf = 0
 
     def feed_bit(self, bit: int) -> None:
         bit &= 1
-        msb = (self.reg >> (self.width - 1)) & 1
-        self.reg = (self.reg << 1) & self._mask()
+        msb = (self.reg_al >> 31) & 1
+        poly_al = ((self.poly & self._mask()) << self._sh_up()) & 0xFFFFFFFF
+        self.reg_al = (self.reg_al << 1) & 0xFFFFFFFF
         if msb ^ bit:
-            self.reg ^= self.poly
+            self.reg_al ^= poly_al
 
     def start_feed(self, data: int, nbits: int = 8) -> None:
         data &= 0xFFFFFFFF
@@ -83,17 +109,14 @@ class CrcUnit:
             self.busy = False
 
     def feed_word(self, data: int, nbits: int = 8) -> None:
-        """Blocking helper (for unit tests); runs start_feed + step until done."""
+        """Blocking helper; runs start_feed + step until done."""
         self.start_feed(data, nbits)
         while self.busy:
             self.step()
 
     def value(self) -> int:
-        v = self.reg & self._mask()
         if self.ref_out:
-            r = 0
-            for i in range(self.width):
-                if (v >> i) & 1:
-                    r |= 1 << (self.width - 1 - i)
-            v = r
+            v = _rev32(self.reg_al)
+        else:
+            v = (self.reg_al >> self._sh_up()) & self._mask()
         return (v ^ self.xor_out) & self._mask()

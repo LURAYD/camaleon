@@ -1,8 +1,22 @@
 {
+  "meta": {
+    "flow": "Classic",
+    "substituting_steps": {
+      "+OpenROAD.GeneratePDN": "Camaleon.ExtendPowerStripes",
+      "+OpenROAD.CTS": "Camaleon.BuffersOnSramPins",
+      "+OpenROAD.ResizerTimingPostCTS": "Camaleon.DiodesOnSramPins"
+    }
+  },
   "PL_TARGET_DENSITY_PCT": 55,
   "CLOCK_PERIOD": 20,
   "PL_RESIZER_HOLD_SLACK_MARGIN": 0.15,
   "GRT_RESIZER_HOLD_SLACK_MARGIN": 0.1,
+  "RSZ_DONT_TOUCH_RX": "^sram_pin_net_",
+  "MAX_SLEW_VIOLATION_CORNERS": ["*"],
+  "MAX_CAP_VIOLATION_CORNERS": ["*"],
+  "EXTEND_STRIPES_SRAM_ALL_COLUMNS": false,
+  "EXTEND_STRIPES_SRAM_ARRAY_EVERY_OTHER": true,
+  "EXTEND_STRIPES_PIN_FACE_MARGIN": 0,
   "RUN_LINTER": 1,
   "LINTER_INCLUDE_PDK_MODELS": 1,
   "CLOCK_PORT": "clk",

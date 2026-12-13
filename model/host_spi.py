@@ -100,24 +100,30 @@ class HostSpiSlave:
             elif bidx == 6:
                 return self.word_acc & 0xFF
         elif cmd == CMD_FIFO1_POP:
-            if bidx == 1:
-                self.word_acc = chip.host_rx_fifo.pop(0) if chip.host_rx_fifo else 0
+            sub = (bidx - 1) & 3
+            if sub == 0:
+                self.word_acc = chip.host_rx_fifo[0] if chip.host_rx_fifo else 0
                 return (self.word_acc >> 24) & 0xFF
-            elif bidx == 2:
+            elif sub == 1:
+                if chip.host_rx_fifo:
+                    chip.host_rx_fifo.pop(0)
                 return (self.word_acc >> 16) & 0xFF
-            elif bidx == 3:
+            elif sub == 2:
                 return (self.word_acc >> 8) & 0xFF
-            elif bidx == 4:
+            else:
                 return self.word_acc & 0xFF
         elif cmd == CMD_FIFO2_POP:
-            if bidx == 1:
-                self.word_acc = chip.host_status_fifo.pop(0) if chip.host_status_fifo else 0
+            sub = (bidx - 1) & 3
+            if sub == 0:
+                self.word_acc = chip.host_status_fifo[0] if chip.host_status_fifo else 0
                 return (self.word_acc >> 24) & 0xFF
-            elif bidx == 2:
+            elif sub == 1:
+                if chip.host_status_fifo:
+                    chip.host_status_fifo.pop(0)
                 return (self.word_acc >> 16) & 0xFF
-            elif bidx == 3:
+            elif sub == 2:
                 return (self.word_acc >> 8) & 0xFF
-            elif bidx == 4:
+            else:
                 return self.word_acc & 0xFF
         elif cmd == CMD_LEARN_READ:
             vals = [
@@ -181,10 +187,7 @@ class HostSpiSlave:
     def _on_rx_byte(self, chip: Any, cmd: int, bidx: int, val: int) -> None:
         if cmd == CMD_CTRL_WRITE and bidx == 1:
             if val & 0x02:
-                chip.host_tx_fifo.clear()
-                chip.host_rx_fifo.clear()
-                chip.host_status_fifo.clear()
-                chip.host_aux_fifo.clear()
+                chip.soft_reset_subsystems()
             if val & 0x01:
                 chip.fsm.reset()
                 chip.fsm.halted = False
@@ -209,9 +212,9 @@ class HostSpiSlave:
                 self.addr_reg |= val & 0xFF
         elif cmd == CMD_FIFO0_PUSH:
             self.word_acc = ((self.word_acc << 8) | val) & 0xFFFFFFFF
-            if bidx == 4 and len(chip.host_tx_fifo) < 8:
+            if bidx >= 1 and ((bidx - 1) & 3) == 3 and len(chip.host_tx_fifo) < 8:
                 chip.host_tx_fifo.append(self.word_acc)
         elif cmd == CMD_FIFO3_PUSH:
             self.word_acc = ((self.word_acc << 8) | val) & 0xFFFFFFFF
-            if bidx == 4 and len(chip.host_aux_fifo) < 4:
+            if bidx >= 1 and ((bidx - 1) & 3) == 3 and len(chip.host_aux_fifo) < 4:
                 chip.host_aux_fifo.append(self.word_acc)

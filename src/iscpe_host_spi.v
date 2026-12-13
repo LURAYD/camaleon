@@ -1,5 +1,6 @@
 /*
  * Host SPI Mode 0 Slave (2-FF oversampled on 50 MHz clk).
+ * Supports multi-word SRAM & FIFO bursts and full subsystem soft reset.
  * Matches model/host_spi.py command set and timing.
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -19,7 +20,7 @@ module iscpe_host_spi (
     // Control & status
     output reg         fsm_run,
     output reg         fsm_start_pulse,
-    output reg         soft_rst_fifos,
+    output reg         soft_rst_all,
     output reg         irq_en,
     input  wire        fsm_halted,
     input  wire [ 8:0] fsm_pc,
@@ -84,6 +85,7 @@ module iscpe_host_spi (
   wire [7:0]  status_byte = {fsm_halted, learn_done, !fifo1_empty, !fifo2_empty, fifo0_full, 3'b000};
   wire [7:0]  active_cmd  = (byte_idx == 12'd0) ? new_rx_byte : cur_cmd;
   wire [11:0] next_bidx   = byte_idx + 12'd1;
+  wire [1:0]  pop_sub     = next_bidx[1:0] - 2'd1;
   wire        _unused_spi = &{fsm_pc[8], 1'b0};
 
   always @(posedge clk) begin
@@ -107,7 +109,7 @@ module iscpe_host_spi (
       sram_rd_dly     <= 1'b0;
       fsm_run         <= 1'b0;
       fsm_start_pulse <= 1'b0;
-      soft_rst_fifos  <= 1'b0;
+      soft_rst_all    <= 1'b0;
       irq_en          <= 1'b1;
       host_sram_wen   <= 1'b0;
       host_sram_ren   <= 1'b0;
@@ -132,7 +134,7 @@ module iscpe_host_spi (
 
       // Clear 1-cycle strobes
       fsm_start_pulse <= 1'b0;
-      soft_rst_fifos  <= 1'b0;
+      soft_rst_all    <= 1'b0;
       host_sram_wen   <= 1'b0;
       host_sram_ren   <= 1'b0;
       fifo0_push      <= 1'b0;
@@ -167,7 +169,7 @@ module iscpe_host_spi (
             case (cur_cmd)
               CMD_CTRL_WRITE: begin
                 if (byte_idx == 12'd1) begin
-                  if (new_rx_byte[1]) soft_rst_fifos <= 1'b1;
+                  if (new_rx_byte[1]) soft_rst_all <= 1'b1;
                   if (new_rx_byte[0]) begin
                     fsm_run         <= 1'b1;
                     fsm_start_pulse <= 1'b1;
@@ -203,14 +205,14 @@ module iscpe_host_spi (
               end
               CMD_FIFO0_PUSH: begin
                 word_acc <= {word_acc[23:0], new_rx_byte};
-                if (byte_idx == 12'd4) begin
+                if (((byte_idx - 12'd1) & 12'd3) == 12'd3) begin
                   fifo0_push <= 1'b1;
                   fifo0_din  <= {word_acc[23:0], new_rx_byte};
                 end
               end
               CMD_FIFO3_PUSH: begin
                 word_acc <= {word_acc[23:0], new_rx_byte};
-                if (byte_idx == 12'd4) begin
+                if (((byte_idx - 12'd1) & 12'd3) == 12'd3) begin
                   fifo3_push <= 1'b1;
                   fifo3_din  <= {word_acc[23:0], new_rx_byte};
                 end
@@ -234,24 +236,32 @@ module iscpe_host_spi (
                 else                         tx_shift <= 8'd0;
               end
               CMD_FIFO1_POP: begin
-                if (next_bidx == 12'd1) begin
-                  word_acc  <= fifo1_dout;
-                  tx_shift  <= fifo1_dout[31:24];
-                  fifo1_pop <= 1'b1;
-                end else if (next_bidx == 12'd2) tx_shift <= word_acc[23:16];
-                else if (next_bidx == 12'd3)     tx_shift <= word_acc[15:8];
-                else if (next_bidx == 12'd4)     tx_shift <= word_acc[7:0];
-                else                             tx_shift <= 8'd0;
+                case (pop_sub)
+                  2'd0: begin
+                    word_acc <= fifo1_dout;
+                    tx_shift <= fifo1_dout[31:24];
+                  end
+                  2'd1: begin
+                    tx_shift  <= word_acc[23:16];
+                    fifo1_pop <= 1'b1;
+                  end
+                  2'd2: tx_shift <= word_acc[15:8];
+                  2'd3: tx_shift <= word_acc[7:0];
+                endcase
               end
               CMD_FIFO2_POP: begin
-                if (next_bidx == 12'd1) begin
-                  word_acc  <= fifo2_dout;
-                  tx_shift  <= fifo2_dout[31:24];
-                  fifo2_pop <= 1'b1;
-                end else if (next_bidx == 12'd2) tx_shift <= word_acc[23:16];
-                else if (next_bidx == 12'd3)     tx_shift <= word_acc[15:8];
-                else if (next_bidx == 12'd4)     tx_shift <= word_acc[7:0];
-                else                             tx_shift <= 8'd0;
+                case (pop_sub)
+                  2'd0: begin
+                    word_acc <= fifo2_dout;
+                    tx_shift <= fifo2_dout[31:24];
+                  end
+                  2'd1: begin
+                    tx_shift  <= word_acc[23:16];
+                    fifo2_pop <= 1'b1;
+                  end
+                  2'd2: tx_shift <= word_acc[15:8];
+                  2'd3: tx_shift <= word_acc[7:0];
+                endcase
               end
               CMD_LEARN_READ: begin
                 case (next_bidx)

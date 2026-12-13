@@ -49,8 +49,11 @@ from model.wire_cell import (
     CLK_INTERNAL_STRETCH,
     LUT_MANCHESTER_8023,
     LUT_NRZ,
+    LUT_NRZI,
     LUT_PWM_HIGH_FIRST,
     PIN_NONE,
+    RX_ENC_MANCHESTER,
+    RX_ENC_NRZI,
     RX_START_FALLING,
     RX_START_RISING,
     WC_DUPLEX,
@@ -653,7 +656,7 @@ async def test_7_majority_noise_and_link_score_rtl(dut):
     wave_n = [1] * 40
     for b in bits_n:
         wave_n.extend([b] * 40)
-    wave_n[40 + 2 * 40 + 20] = 0  # 1-cycle EMI spike at sample point
+    wave_n[40 + 2 * 40 + 21] = 0  # 1-cycle EMI spike on exact sample point of bit 2
     wave_n.extend([1] * 100)
 
     for cyc in range(len(wave_n)):
@@ -674,4 +677,235 @@ async def test_7_majority_noise_and_link_score_rtl(dut):
         )
     assert await h.pop_fifo1() == 0x2D
     assert await h.pop_fifo2() == 1
+
+
+@cocotb.test()
+async def test_8_gapless_manchester_nrzi_and_crc_race_rtl(dut):
+    """Verify gapless tx_shadow Manchester/NRZI TX->RX on P13/P14 + back-to-back CRC_FEED->CRC_READ."""
+    cocotb.start_soon(Clock(dut.clk, 20, units="ns").start())
+    h = DutHarness(dut, pull_levels=0x7FFFF)
+    await h.reset(pull_levels=0x7FFFF)
+
+    # Part A: 3 gapless Manchester bytes via tx_shadow on P13 loopback + back-to-back CRC-32 race check
+    tx_bytes = [0xA5, 0x3C, 0x96]
+    prog_man = [
+        (OP_CFG_WC, 0, "data_pin", 13),
+        (OP_CFG_WC, 0, "clk_pin", PIN_NONE),
+        (OP_CFG_WC, 0, "mode", WC_TX),
+        (OP_CFG_WC, 0, "bit_order", 0),
+        (OP_CFG_WC, 0, "period", 20),
+        (OP_CFG_WC, 0, "t_split0", 10),
+        (OP_CFG_WC, 0, "t_split1", 10),
+        (OP_CFG_WC, 0, "lut4", LUT_MANCHESTER_8023),
+        (OP_CFG_WC, 0, "frame_len", 8),
+        (OP_CFG_WC, 0, "idle_out", 1),
+        (OP_CFG_WC, 0, "drive_when_idle", True),
+        (OP_CFG_WC, 1, "data_pin", PIN_NONE),
+        (OP_CFG_WC, 1, "rx_pin", 13),
+        (OP_CFG_WC, 1, "mode", WC_RX),
+        (OP_CFG_WC, 1, "rx_enc", RX_ENC_MANCHESTER),
+        (OP_CFG_WC, 1, "bit_order", 0),
+        (OP_CFG_WC, 1, "period", 20),
+        (OP_CFG_WC, 1, "t_split0", 10),
+        (OP_CFG_WC, 1, "sample_offset", 15),
+        (OP_CFG_WC, 1, "rx_start_edge", RX_START_FALLING),
+        (OP_CFG_WC, 1, "frame_len", 24),
+        (OP_SLEEP, 10),
+        (OP_WC_LOAD, 0, "FIFO0"),
+        (OP_START_WC, 0b0011),
+        (OP_WC_LOAD, 0, "FIFO0"),
+        (OP_WC_LOAD, 0, "FIFO0"),
+        (OP_WAIT_EV, EV_WC1_DONE, 2000, "@fail"),
+        (OP_WC_READ, 1, "FIFO1", "payload"),
+        (OP_WC_READ, 1, "FIFO2", "errors"),
+        # Back-to-back CRC_FEED -> CRC_READ (tests crc_busy_eff hazard fix!)
+        (OP_CRC_CFG, 32, 0x04C11DB7, 0xFFFFFFFF, True, True, 0xFFFFFFFF),
+        (OP_LDI, "R0", 0x4A),
+        (OP_CRC_FEED, "R0", 8),
+        (OP_CRC_READ, "R1"),
+        (OP_FIFO_PUSH, "R1", 1),
+        "fail:",
+        (OP_HALT,),
+    ]
+    await h.load_program(prog_man)
+    for b in tx_bytes:
+        await h.push_fifo0(b)
+    await h.start_fsm()
+    for _ in range(2500):
+        await h.step(1)
+        if h.halted():
+            break
+    assert h.halted(), "Manchester RTL test did not halt"
+    expected_man = tx_bytes[0] | (tx_bytes[1] << 8) | (tx_bytes[2] << 16)
+    got_man = await h.pop_fifo1()
+    got_crc = await h.pop_fifo1()
+    got_err = await h.pop_fifo2()
+    assert got_man == expected_man, f"RTL Manchester {hex(got_man)} != {hex(expected_man)}"
+    assert got_err == 0, f"RTL Manchester phase errors {got_err}"
+    exp_crc = zlib.crc32(bytes([0x4A])) & 0xFFFFFFFF
+    assert got_crc == exp_crc, f"RTL back-to-back CRC {hex(got_crc)} != {hex(exp_crc)}"
+
+    # Part B: soft_rst via SPI CTRL_WRITE 0x02 + 3 gapless USB Low-Speed NRZI bytes on P14
+    await h.spi_xfer([CMD_CTRL_WRITE, 0x02])
+    nrzi_bytes = [0x80, 0xA5, 0x5A]
+    prog_nrzi = [
+        (OP_CFG_WC, 0, "data_pin", 14),
+        (OP_CFG_WC, 0, "clk_pin", PIN_NONE),
+        (OP_CFG_WC, 0, "mode", WC_TX),
+        (OP_CFG_WC, 0, "bit_order", 0),
+        (OP_CFG_WC, 0, "period", 16),
+        (OP_CFG_WC, 0, "t_split0", 8),
+        (OP_CFG_WC, 0, "t_split1", 8),
+        (OP_CFG_WC, 0, "lut4", LUT_NRZI),
+        (OP_CFG_WC, 0, "frame_len", 8),
+        (OP_CFG_WC, 0, "idle_out", 1),
+        (OP_CFG_WC, 0, "drive_when_idle", True),
+        (OP_CFG_WC, 1, "data_pin", PIN_NONE),
+        (OP_CFG_WC, 1, "rx_pin", 14),
+        (OP_CFG_WC, 1, "mode", WC_RX),
+        (OP_CFG_WC, 1, "rx_enc", RX_ENC_NRZI),
+        (OP_CFG_WC, 1, "bit_order", 0),
+        (OP_CFG_WC, 1, "period", 16),
+        (OP_CFG_WC, 1, "sample_offset", 8),
+        (OP_CFG_WC, 1, "idle_out", 1),
+        (OP_CFG_WC, 1, "rx_start_edge", RX_START_FALLING),
+        (OP_CFG_WC, 1, "frame_len", 24),
+        (OP_SLEEP, 10),
+        (OP_WC_LOAD, 0, "FIFO0"),
+        (OP_START_WC, 0b0011),
+        (OP_WC_LOAD, 0, "FIFO0"),
+        (OP_WC_LOAD, 0, "FIFO0"),
+        (OP_WAIT_EV, EV_WC1_DONE, 2000, "@fail"),
+        (OP_WC_READ, 1, "FIFO1", "payload"),
+        "fail:",
+        (OP_HALT,),
+    ]
+    await h.load_program(prog_nrzi)
+    for b in nrzi_bytes:
+        await h.push_fifo0(b)
+    await h.start_fsm()
+    for _ in range(2500):
+        await h.step(1)
+        if h.halted():
+            break
+    assert h.halted(), "NRZI RTL test did not halt"
+    expected_nrzi = nrzi_bytes[0] | (nrzi_bytes[1] << 8) | (nrzi_bytes[2] << 16)
+    got_nrzi = await h.pop_fifo1()
+    assert got_nrzi == expected_nrzi, f"RTL NRZI {hex(got_nrzi)} != {hex(expected_nrzi)}"
+
+
+@cocotb.test()
+async def test_9_zero_jitter_reflex_and_spi_burst_rtl(dut):
+    """Verify 0.0 ns jitter hardware REFLEX transponder (WC0->WC1) + soft_rst + SPI multi-word burst."""
+    cocotb.start_soon(Clock(dut.clk, 20, units="ns").start())
+    h = DutHarness(dut, pull_levels=0x7FFFF)
+    await h.reset(pull_levels=0x7FFFF)
+
+    period = 20
+    prog = [
+        (OP_CFG_WC, 0, "rx_pin", 8),
+        (OP_CFG_WC, 0, "mode", WC_RX_MATCH),
+        (OP_CFG_WC, 0, "bit_order", 0),
+        (OP_CFG_WC, 0, "period", period),
+        (OP_CFG_WC, 0, "sample_offset", period // 2),
+        (OP_CFG_WC, 0, "rx_start_edge", RX_START_FALLING),
+        (OP_CFG_WC, 0, "frame_len", 10),
+        (OP_CFG_WC, 0, "static_mask", 0b10_0000_0001),
+        (OP_CFG_WC, 0, "static_val",  0b10_0000_0000),
+        (OP_CFG_WC, 1, "data_pin", 0),
+        (OP_CFG_WC, 1, "mode", WC_TX_MIMIC),
+        (OP_CFG_WC, 1, "bit_order", 0),
+        (OP_CFG_WC, 1, "period", period),
+        (OP_CFG_WC, 1, "t_split0", period // 2),
+        (OP_CFG_WC, 1, "t_split1", period // 2),
+        (OP_CFG_WC, 1, "lut4", LUT_NRZ),
+        (OP_CFG_WC, 1, "frame_len", 10),
+        (OP_CFG_WC, 1, "static_mask", 0b10_0000_0001),
+        (OP_CFG_WC, 1, "static_val",  0b10_0000_0000),
+        (OP_CFG_WC, 1, "idle_out", 1),
+        (OP_CFG_WC, 1, "drive_when_idle", True),
+        (OP_CFG_WC, "REFLEX", "delay", 12),
+        (OP_CFG_WC, "REFLEX", "ctrl", 0b111),
+        (OP_LDI, "R0", 4),
+        "loop:",
+        (OP_START_WC, 0b0001),
+        (OP_WAIT_EV, EV_WC0_DONE, 4000, "@done"),
+        (OP_LDI, "R1", 0xABCD),
+        (OP_CRC_FEED, "R1", 16),
+        (OP_CRC_READ, "R2"),
+        (OP_WAIT_EV, EV_WC1_DONE, 4000, "@done"),
+        (OP_DJNZ, "R0", "@loop"),
+        "done:",
+        (OP_HALT,),
+    ]
+    await h.load_program(prog)
+    await h.start_fsm()
+
+    frames = [0x11, 0x22, 0x33, 0x44]
+    gaps = [310, 347, 323, 389]
+    rx_wave: List[int] = [1] * 80
+    rx_starts: List[int] = []
+    for b, gap in zip(frames, gaps):
+        rx_starts.append(len(rx_wave))
+        bits = [0] + [(b >> i) & 1 for i in range(8)] + [1]
+        for bit in bits:
+            rx_wave.extend([bit] * period)
+        rx_wave.extend([1] * gap)
+
+    tx_trace: List[int] = []
+    for cyc in range(len(rx_wave) + 200):
+        p8 = rx_wave[cyc] if cyc < len(rx_wave) else 1
+        h.ext_out = p8 << 8
+        h.ext_oe = 1 << 8
+        bus = await h.step(1)
+        tx_trace.append(bus & 1)
+        if h.halted():
+            break
+    assert h.halted(), "REFLEX RTL test did not halt"
+
+    tx_starts: List[int] = []
+    tx_vals: List[int] = []
+    idx = 1
+    while idx < len(tx_trace) - 10 * period:
+        if tx_trace[idx - 1] == 1 and tx_trace[idx] == 0:
+            tx_starts.append(idx)
+            val = 0
+            for bi in range(8):
+                if tx_trace[idx + period // 2 + (bi + 1) * period]:
+                    val |= 1 << bi
+            tx_vals.append(val)
+            idx += 9 * period + period // 2
+        else:
+            idx += 1
+
+    assert tx_vals == frames, f"RTL REFLEX echoed {list(map(hex, tx_vals))} != {list(map(hex, frames))}"
+    turnarounds = [t_tx - t_rx for t_rx, t_tx in zip(rx_starts, tx_starts)]
+    assert max(turnarounds) - min(turnarounds) == 0, f"RTL REFLEX jitter != 0: {turnarounds}"
+
+    # Verify soft_rst_all releases P0 output enable
+    await h.spi_xfer([CMD_CTRL_WRITE, 0x02])
+    await h.step(4)
+    assert (int(dut.uio_oe.value) & 1) == 0, "soft_rst_all did not release P0 uio_oe!"
+
+    # Verify multi-word SPI FIFO0 push + multi-word FIFO1 pop
+    prog_burst = [
+        (OP_FIFO_PULL, "R0", 0),
+        (OP_FIFO_PULL, "R1", 0),
+        (OP_FIFO_PUSH, "R0", 1),
+        (OP_FIFO_PUSH, "R1", 1),
+        (OP_HALT,),
+    ]
+    await h.load_program(prog_burst)
+    await h.spi_xfer([CMD_FIFO0_PUSH, 0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE, 0xBA, 0xBE])
+    await h.start_fsm()
+    for _ in range(100):
+        await h.step(1)
+        if h.halted():
+            break
+    assert h.halted()
+    pop2 = await h.spi_xfer([CMD_FIFO1_POP] + [0] * 8)
+    w0 = (pop2[1] << 24) | (pop2[2] << 16) | (pop2[3] << 8) | pop2[4]
+    w1 = (pop2[5] << 24) | (pop2[6] << 16) | (pop2[7] << 8) | pop2[8]
+    assert (w0, w1) == (0xDEADBEEF, 0xCAFEBABE), f"RTL SPI burst {(hex(w0), hex(w1))} mismatch"
+
 

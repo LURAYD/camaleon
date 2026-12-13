@@ -1,6 +1,6 @@
 /*
  * 32-bit Binary Micro-FSM Transaction Orchestrator (512x32 SRAM).
- * Matches model/micro_fsm.py cycle-for-cycle (1-cycle SRAM prefetch, stalls, CSR bus).
+ * Matches model/micro_fsm.py cycle-for-cycle (1-cycle SRAM prefetch, shadow & CRC stalls, CSR bus).
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -9,6 +9,7 @@
 module iscpe_micro_fsm (
     input  wire        clk,
     input  wire        rst_n,
+    input  wire        soft_rst,
 
     // Host control
     input  wire        host_run,
@@ -29,7 +30,7 @@ module iscpe_micro_fsm (
     output reg  [18:0] pin_out_ovr,
     output reg  [18:0] pin_oe_ovr,
 
-    // Shared CSR write bus to WC0..WC3, LEARN, CRC
+    // Shared CSR write bus to WC0..WC3, LEARN, CRC, REFLEX
     output reg         csr_wr,
     output reg  [ 2:0] csr_unit,
     output reg  [ 5:0] csr_id,
@@ -38,7 +39,8 @@ module iscpe_micro_fsm (
     output reg  [15:0] csr_imm16,
     output reg  [31:0] csr_wdata32,
 
-    // WireCell controls & readbacks
+    // WireCell controls, shadow backpressure & readbacks
+    input  wire [ 3:0] wc_shadow_full,
     output reg  [ 3:0] wc_start_mask,
     output reg  [ 3:0] wc_stop_mask,
     output reg  [ 3:0] wc_load_mask,
@@ -136,11 +138,13 @@ module iscpe_micro_fsm (
   wire [ 1:0] r_s_ld = w[23:22];
   wire [ 1:0] r_s_fp = w[25:24];
 
-  wire executing = host_run && !halted && !crc_busy && (sleep_cnt == 20'd0) && !waiting_ev && !fetch_stall;
+  // Include crc_feed_start so back-to-back OP_CRC_FEED -> OP_CRC_READ stalls cleanly
+  wire crc_busy_eff = crc_busy || crc_feed_start;
+  wire executing    = host_run && !halted && !crc_busy_eff && (sleep_cnt == 20'd0) && !waiting_ev && !fetch_stall;
 
-  // Backpressure stall check on current instruction
-  wire stall_wc_load   = (op == OP_WC_LOAD)   && w[24] && fifo0_empty;
-  wire stall_fifo_pull = (op == OP_FIFO_PULL) && (w[24] ? fifo3_empty : fifo0_empty);
+  // Backpressure stall check on current instruction (FIFO empty/full + 1-cycle pop hazard + WC tx_shadow full)
+  wire stall_wc_load   = (op == OP_WC_LOAD)   && (wc_shadow_full[w[26:25]] || (w[24] && (fifo0_empty || fifo0_pop)));
+  wire stall_fifo_pull = (op == OP_FIFO_PULL) && (w[24] ? (fifo3_empty || fifo3_pop) : (fifo0_empty || fifo0_pop));
   wire stall_wc_read   = (op == OP_WC_READ)   && ((w[24:23] == 2'd1 && fifo1_full) || (w[24:23] == 2'd2 && fifo2_full));
   wire stall_fifo_push = (op == OP_FIFO_PUSH) && (w[23] ? fifo2_full : fifo1_full);
   wire instr_stall     = executing && (stall_wc_load || stall_fifo_pull || stall_wc_read || stall_fifo_push);
@@ -171,7 +175,7 @@ module iscpe_micro_fsm (
   wire [8:0] next_pc_seq = pc + 9'd1;
   assign sram_addr = (fetch_stall || instr_stall || (op == OP_WAIT_EV && ((ev_bits & w[25:14]) == 12'd0)))
                      ? pc : next_pc_seq;
-  assign sram_ren  = host_run && !halted && !crc_busy && (sleep_cnt == 20'd0) && !waiting_ev;
+  assign sram_ren  = host_run && !halted && !crc_busy_eff && (sleep_cnt == 20'd0) && !waiting_ev;
 
   // Selected WC readback value
   reg [31:0] wc_rd_val;
@@ -210,49 +214,49 @@ module iscpe_micro_fsm (
   integer i;
   always @(posedge clk) begin
     if (!rst_n) begin
-      halted          <= 1'b1;
-      pc              <= 9'd0;
-      link            <= 9'd0;
+      halted           <= 1'b1;
+      pc               <= 9'd0;
+      link             <= 9'd0;
       for (i = 0; i < 4; i = i + 1) regs[i] <= 32'd0;
-      flag_z          <= 1'b0;
-      flag_lt         <= 1'b0;
-      fetch_stall     <= 1'b1;
-      sleep_cnt       <= 20'd0;
-      waiting_ev      <= 1'b0;
-      wait_mask       <= 12'd0;
-      wait_timeout    <= 20'd0;
-      wait_timeout_pc <= 9'd0;
-      timeout_reg     <= 20'd0;
-      pin_out_ovr     <= 19'd0;
-      pin_oe_ovr      <= 19'd0;
+      flag_z           <= 1'b0;
+      flag_lt          <= 1'b0;
+      fetch_stall      <= 1'b1;
+      sleep_cnt        <= 20'd0;
+      waiting_ev       <= 1'b0;
+      wait_mask        <= 12'd0;
+      wait_timeout     <= 20'd0;
+      wait_timeout_pc  <= 9'd0;
+      timeout_reg      <= 20'd0;
+      pin_out_ovr      <= 19'd0;
+      pin_oe_ovr       <= 19'd0;
 
-      csr_wr          <= 1'b0;
-      csr_unit        <= 3'd0;
-      csr_id          <= 6'd0;
-      csr_hi          <= 1'b0;
-      csr_full32      <= 1'b0;
-      csr_imm16       <= 16'd0;
-      csr_wdata32     <= 32'd0;
-      wc_start_mask   <= 4'd0;
-      wc_stop_mask    <= 4'd0;
-      wc_load_mask    <= 4'd0;
-      wc_load_data    <= 32'd0;
-      start_learn     <= 1'b0;
-      learn_pin1      <= 5'd0;
-      learn_pin2      <= 5'd31;
-      learn_nframes   <= 4'd4;
-      apply_learn_mask<= 4'd0;
-      apply_tx_pin    <= 5'd0;
-      apply_mode      <= 3'd0;
-      crc_feed_start  <= 1'b0;
-      crc_feed_data   <= 32'd0;
-      crc_feed_nbits  <= 6'd0;
-      fifo0_pop       <= 1'b0;
-      fifo3_pop       <= 1'b0;
-      fifo1_push      <= 1'b0;
-      fifo1_din       <= 32'd0;
-      fifo2_push      <= 1'b0;
-      fifo2_din       <= 32'd0;
+      csr_wr           <= 1'b0;
+      csr_unit         <= 3'd0;
+      csr_id           <= 6'd0;
+      csr_hi           <= 1'b0;
+      csr_full32       <= 1'b0;
+      csr_imm16        <= 16'd0;
+      csr_wdata32      <= 32'd0;
+      wc_start_mask    <= 4'd0;
+      wc_stop_mask     <= 4'd0;
+      wc_load_mask     <= 4'd0;
+      wc_load_data     <= 32'd0;
+      start_learn      <= 1'b0;
+      learn_pin1       <= 5'd0;
+      learn_pin2       <= 5'd31;
+      learn_nframes    <= 4'd4;
+      apply_learn_mask <= 4'd0;
+      apply_tx_pin     <= 5'd0;
+      apply_mode       <= 3'd0;
+      crc_feed_start   <= 1'b0;
+      crc_feed_data    <= 32'd0;
+      crc_feed_nbits   <= 6'd0;
+      fifo0_pop        <= 1'b0;
+      fifo3_pop        <= 1'b0;
+      fifo1_push       <= 1'b0;
+      fifo1_din        <= 32'd0;
+      fifo2_push       <= 1'b0;
+      fifo2_din        <= 32'd0;
     end else begin
       // Clear 1-cycle strobes
       csr_wr           <= 1'b0;
@@ -280,10 +284,23 @@ module iscpe_micro_fsm (
         timeout_reg     <= 20'd0;
         pin_out_ovr     <= 19'd0;
         pin_oe_ovr      <= 19'd0;
+      end else if (soft_rst) begin
+        halted          <= 1'b1;
+        pc              <= 9'd0;
+        link            <= 9'd0;
+        for (i = 0; i < 4; i = i + 1) regs[i] <= 32'd0;
+        flag_z          <= 1'b0;
+        flag_lt         <= 1'b0;
+        fetch_stall     <= 1'b1;
+        sleep_cnt       <= 20'd0;
+        waiting_ev      <= 1'b0;
+        timeout_reg     <= 20'd0;
+        pin_out_ovr     <= 19'd0;
+        pin_oe_ovr      <= 19'd0;
       end else if (!host_run) begin
         halted <= 1'b1;
       end else if (!halted) begin
-        if (crc_busy) begin
+        if (crc_busy_eff) begin
           // Wait for nibble-serial CRC
         end else if (sleep_cnt > 20'd0) begin
           sleep_cnt <= sleep_cnt - 20'd1;

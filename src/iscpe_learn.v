@@ -1,6 +1,6 @@
 /*
  * Pure-hardware In-Situ Protocol Inference Engine (LEARN).
- * Matches model/learn_unit.py cycle-for-cycle (0 dividers, 100% posedge).
+ * Matches model/learn_unit.py cycle-for-cycle (0 dividers, 0 multipliers, 100% posedge).
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -9,6 +9,7 @@
 module iscpe_learn (
     input  wire        clk,
     input  wire        rst_n,
+    input  wire        soft_rst,
 
     input  wire [18:0] pins_in_sync,
 
@@ -165,8 +166,12 @@ module iscpe_learn (
     end
   end
 
-  wire [15:0] eop_gap_cal = cand_t_min * {12'd0, eop_mult};
-  wire [15:0] eop_gap_cap = t_min * {12'd0, eop_mult};
+  // Multiplier-free power-of-2 shift for EOP gap detection
+  wire [ 2:0] eop_sh      = (eop_mult <= 4'd2) ? 3'd1 :
+                            (eop_mult <= 4'd4) ? 3'd2 :
+                            (eop_mult <= 4'd8) ? 3'd3 : 3'd4;
+  wire [15:0] eop_gap_cal = cand_t_min << eop_sh;
+  wire [15:0] eop_gap_cap = t_min << eop_sh;
   wire [15:0] half_t      = (t_min[15:1] == 15'd0) ? 16'd1 : {1'b0, t_min[15:1]};
   wire [ 2:0] next_maj    = {maj_buf[1:0], sig1};
   wire        maj_bit     = (next_maj[0] & next_maj[1]) | (next_maj[0] & next_maj[2]) | (next_maj[1] & next_maj[2]);
@@ -188,7 +193,7 @@ module iscpe_learn (
 
   integer k;
   always @(posedge clk) begin
-    if (!rst_n) begin
+    if (!rst_n || soft_rst) begin
       pin_primary        <= 5'd8;
       pin_secondary      <= PIN_NONE;
       glitch_min         <= 4'd3;

@@ -18,15 +18,25 @@ jobs:
       - name: Install Python packages
         run: pip install -r test/requirements.txt
 
-      - name: Run Python golden model suites
+      - name: Run Python golden model suites (10/10)
         run: python3 tests/test_scenarios.py
 
-      - name: Run cocotb RTL tests
+      - name: Run 18-mutant hardware fault-injection suite
+        run: python3 tests/test_mutants.py
+
+      - name: Run cocotb RTL tests (9/9)
         run: |
           cd test
           make clean
           make
-          python3 -c "import xml.etree.ElementTree as ET, sys; r=ET.parse('results.xml').getroot(); tests=len(list(r.iter('testcase'))); errs=len(list(r.iter('failure')))+len(list(r.iter('error'))); print(f'cocotb: {tests} tests, {errs} failures/errors'); sys.exit(1 if tests==0 or errs>0 else 0)"
+          python3 -c "import xml.etree.ElementTree as ET, sys; r=ET.parse('results.xml').getroot(); tests=len(list(r.iter('testcase'))); errs=len(list(r.iter('failure')))+len(list(r.iter('error'))); print(f'cocotb RTL: {tests} tests, {errs} failures/errors'); sys.exit(1 if tests==0 or errs>0 else 0)"
+
+      - name: Run third-party cocotbext protocol oracle tests (UART/SPI/I2C)
+        run: |
+          cd test/oracle
+          make clean
+          make
+          python3 -c "import xml.etree.ElementTree as ET, sys; r=ET.parse('results.xml').getroot(); tests=len(list(r.iter('testcase'))); errs=len(list(r.iter('failure')))+len(list(r.iter('error'))); print(f'cocotbext oracles: {tests} tests, {errs} failures/errors'); sys.exit(1 if tests==0 or errs>0 else 0)"
 
       - name: Upload test results
         if: always()
@@ -36,3 +46,4 @@ jobs:
           path: |
             test/tb.fst
             test/results.xml
+            test/oracle/results.xml

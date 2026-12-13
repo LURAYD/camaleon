@@ -53,9 +53,12 @@ from model.wire_cell import (
     CLK_INTERNAL_STRETCH,
     LUT_MANCHESTER_8023,
     LUT_NRZ,
+    LUT_NRZI,
     LUT_PWM_HIGH_FIRST,
     LUT_PWM_LOW_FIRST,
     PIN_NONE,
+    RX_ENC_MANCHESTER,
+    RX_ENC_NRZI,
     RX_START_FALLING,
     RX_START_RISING,
     WC_DUPLEX,
@@ -841,8 +844,8 @@ def test_pwm_onewire_and_link_quality() -> None:
     wave_n = [1] * 40
     for b in bits_n:
         wave_n.extend([b] * 40)
-    # Inject 1-cycle EMI glitch in middle of bit 2 (payload bit 0, true=1 -> 1-cycle dip to 0)
-    glitch_idx = 40 + 2 * 40 + 20
+    # Inject 1-cycle EMI glitch on the exact sample cycle of bit 2 (payload bit 0, true=1 -> dip to 0)
+    glitch_idx = 40 + 2 * 40 + 21
     wave_n[glitch_idx] = 0
     wave_n.extend([1] * 100)
     bus = 0x7FFFF
@@ -922,6 +925,233 @@ def test_host_spi_boot_and_exec() -> None:
     print(f"  PASS: Host SPI loaded {len(words)} words, verified readback, ran FSM, popped {hex(res_word)}!")
 
 
+# ---------------------------------------------------------------------------
+# Test 9: Gapless Multi-Byte Manchester IEEE 802.3 (+CDR) & USB NRZI Streaming
+# ---------------------------------------------------------------------------
+def test_gapless_manchester_and_nrzi_streaming() -> None:
+    print("[TEST 9] Gapless tx_shadow Manchester IEEE 802.3 (+CDR) & USB NRZI TX->RX...")
+
+    # Part A: 3 gapless Manchester bytes via tx_shadow on P13 internal loopback
+    chip = ProtocolChip()
+    chip.reset(pull_levels=0x7FFFF)
+    tx_bytes = [0xA5, 0x3C, 0x96]
+    chip.host_tx_fifo.extend(tx_bytes)
+
+    prog_man = [
+        (OP_CFG_WC, 0, "data_pin", 13),
+        (OP_CFG_WC, 0, "clk_pin", PIN_NONE),
+        (OP_CFG_WC, 0, "mode", WC_TX),
+        (OP_CFG_WC, 0, "bit_order", 0),
+        (OP_CFG_WC, 0, "period", 20),
+        (OP_CFG_WC, 0, "t_split0", 10),
+        (OP_CFG_WC, 0, "t_split1", 10),
+        (OP_CFG_WC, 0, "lut4", LUT_MANCHESTER_8023),
+        (OP_CFG_WC, 0, "frame_len", 8),
+        (OP_CFG_WC, 0, "idle_out", 1),
+        (OP_CFG_WC, 0, "drive_when_idle", True),
+        (OP_CFG_WC, 1, "data_pin", PIN_NONE),
+        (OP_CFG_WC, 1, "rx_pin", 13),  # P13 internal readback loopback!
+        (OP_CFG_WC, 1, "mode", WC_RX),
+        (OP_CFG_WC, 1, "rx_enc", RX_ENC_MANCHESTER),
+        (OP_CFG_WC, 1, "bit_order", 0),
+        (OP_CFG_WC, 1, "period", 20),
+        (OP_CFG_WC, 1, "t_split0", 10),
+        (OP_CFG_WC, 1, "sample_offset", 15),
+        (OP_CFG_WC, 1, "rx_start_edge", RX_START_FALLING),
+        (OP_CFG_WC, 1, "frame_len", 24),
+        (OP_SLEEP, 10),
+        (OP_WC_LOAD, 0, "FIFO0"),      # Byte 0 -> tx_data
+        (OP_START_WC, 0b0011),         # Arm WC1 RX + start WC0 TX simultaneously
+        (OP_WC_LOAD, 0, "FIFO0"),      # Byte 1 -> tx_shadow (0 dead cycles!)
+        (OP_WC_LOAD, 0, "FIFO0"),      # Stalls until Byte 0 finishes, then Byte 2 -> tx_shadow
+        (OP_WAIT_EV, EV_WC1_DONE, 2000, "@fail"),
+        (OP_WC_READ, 1, "FIFO1", "payload"),
+        (OP_WC_READ, 1, "FIFO2", "errors"),
+        "fail:",
+        (OP_HALT,),
+    ]
+    chip.fsm.load_program(prog_man)
+    for _ in range(2500):
+        chip.step(0x7FFFF)
+        if chip.fsm.halted:
+            break
+    assert chip.fsm.halted, "Manchester streaming did not halt"
+    expected_man = tx_bytes[0] | (tx_bytes[1] << 8) | (tx_bytes[2] << 16)
+    assert chip.host_rx_fifo == [expected_man], f"Manchester RX {list(map(hex, chip.host_rx_fifo))} != {hex(expected_man)}"
+    assert chip.host_status_fifo == [0], f"Manchester phase violations: {chip.host_status_fifo}"
+
+    # Part B: 3 gapless USB Low-Speed NRZI bytes via tx_shadow on P14 internal loopback
+    chip2 = ProtocolChip()
+    chip2.reset(pull_levels=0x7FFFF)
+    nrzi_bytes = [0x80, 0xA5, 0x5A]
+    chip2.host_tx_fifo.extend(nrzi_bytes)
+
+    prog_nrzi = [
+        (OP_CFG_WC, 0, "data_pin", 14),
+        (OP_CFG_WC, 0, "clk_pin", PIN_NONE),
+        (OP_CFG_WC, 0, "mode", WC_TX),
+        (OP_CFG_WC, 0, "bit_order", 0),
+        (OP_CFG_WC, 0, "period", 16),
+        (OP_CFG_WC, 0, "t_split0", 8),
+        (OP_CFG_WC, 0, "t_split1", 8),
+        (OP_CFG_WC, 0, "lut4", LUT_NRZI),
+        (OP_CFG_WC, 0, "frame_len", 8),
+        (OP_CFG_WC, 0, "idle_out", 1),
+        (OP_CFG_WC, 0, "drive_when_idle", True),
+        (OP_CFG_WC, 1, "data_pin", PIN_NONE),
+        (OP_CFG_WC, 1, "rx_pin", 14),
+        (OP_CFG_WC, 1, "mode", WC_RX),
+        (OP_CFG_WC, 1, "rx_enc", RX_ENC_NRZI),
+        (OP_CFG_WC, 1, "bit_order", 0),
+        (OP_CFG_WC, 1, "period", 16),
+        (OP_CFG_WC, 1, "sample_offset", 8),
+        (OP_CFG_WC, 1, "idle_out", 1),
+        (OP_CFG_WC, 1, "rx_start_edge", RX_START_FALLING),
+        (OP_CFG_WC, 1, "frame_len", 24),
+        (OP_SLEEP, 10),
+        (OP_WC_LOAD, 0, "FIFO0"),
+        (OP_START_WC, 0b0011),
+        (OP_WC_LOAD, 0, "FIFO0"),
+        (OP_WC_LOAD, 0, "FIFO0"),
+        (OP_WAIT_EV, EV_WC1_DONE, 2000, "@fail"),
+        (OP_WC_READ, 1, "FIFO1", "payload"),
+        "fail:",
+        (OP_HALT,),
+    ]
+    chip2.fsm.load_program(prog_nrzi)
+    for _ in range(2500):
+        chip2.step(0x7FFFF)
+        if chip2.fsm.halted:
+            break
+    assert chip2.fsm.halted, "NRZI streaming did not halt"
+    expected_nrzi = nrzi_bytes[0] | (nrzi_bytes[1] << 8) | (nrzi_bytes[2] << 16)
+    assert chip2.host_rx_fifo == [expected_nrzi], f"NRZI RX {list(map(hex, chip2.host_rx_fifo))} != {hex(expected_nrzi)}"
+    print(f"  PASS: Gapless 24b Manchester ({hex(expected_man)}, 0 err) + 24b USB NRZI ({hex(expected_nrzi)}) via tx_shadow!")
+
+
+# ---------------------------------------------------------------------------
+# Test 10: 0.0 ns Jitter Hardware REFLEX Transponder + soft_rst + SPI Burst
+# ---------------------------------------------------------------------------
+def test_zero_jitter_reflex_and_soft_rst() -> None:
+    print("[TEST 10] 0.0 ns Jitter Hardware REFLEX Transponder + soft_rst + SPI Multi-Word Burst...")
+    chip = ProtocolChip()
+    bench = BusBench(pull_levels=0x7FFFF)
+    chip.reset(pull_levels=0x7FFFF)
+    period = 20
+
+    prog = [
+        (OP_CFG_WC, 0, "rx_pin", 8),
+        (OP_CFG_WC, 0, "mode", WC_RX_MATCH),
+        (OP_CFG_WC, 0, "bit_order", 0),
+        (OP_CFG_WC, 0, "period", period),
+        (OP_CFG_WC, 0, "sample_offset", period // 2),
+        (OP_CFG_WC, 0, "rx_start_edge", RX_START_FALLING),
+        (OP_CFG_WC, 0, "frame_len", 10),
+        (OP_CFG_WC, 0, "static_mask", 0b10_0000_0001),
+        (OP_CFG_WC, 0, "static_val",  0b10_0000_0000),
+        (OP_CFG_WC, 1, "data_pin", 0),
+        (OP_CFG_WC, 1, "mode", WC_TX_MIMIC),
+        (OP_CFG_WC, 1, "bit_order", 0),
+        (OP_CFG_WC, 1, "period", period),
+        (OP_CFG_WC, 1, "t_split0", period // 2),
+        (OP_CFG_WC, 1, "t_split1", period // 2),
+        (OP_CFG_WC, 1, "lut4", LUT_NRZ),
+        (OP_CFG_WC, 1, "frame_len", 10),
+        (OP_CFG_WC, 1, "static_mask", 0b10_0000_0001),
+        (OP_CFG_WC, 1, "static_val",  0b10_0000_0000),
+        (OP_CFG_WC, 1, "idle_out", 1),
+        (OP_CFG_WC, 1, "drive_when_idle", True),
+        # Hardware REFLEX: en=1, on_match=1, fwd_payload=1, delay=12 cycles
+        (OP_CFG_WC, "REFLEX", "delay", 12),
+        (OP_CFG_WC, "REFLEX", "ctrl", 0b111),
+        (OP_LDI, "R0", 5),
+        "loop:",
+        (OP_START_WC, 0b0001),
+        (OP_WAIT_EV, EV_WC0_DONE, 4000, "@done"),
+        # Variable background FSM work (CRC + sleep) while REFLEX fires WC1 autonomously!
+        (OP_LDI, "R1", 0xABCD),
+        (OP_CRC_FEED, "R1", 16),
+        (OP_CRC_READ, "R2"),
+        (OP_WAIT_EV, EV_WC1_DONE, 4000, "@done"),
+        (OP_DJNZ, "R0", "@loop"),
+        "done:",
+        (OP_HALT,),
+    ]
+    chip.fsm.load_program(prog)
+
+    frames = [0x11, 0x22, 0x33, 0x44, 0x55]
+    rx_wave: List[int] = [1] * 80
+    rx_starts: List[int] = []
+    # Deliberately vary inter-frame gaps so FSM phase is different on every frame!
+    gaps = [310, 347, 323, 389, 400]
+    for b, gap in zip(frames, gaps):
+        rx_starts.append(len(rx_wave))
+        bits = [0] + [(b >> i) & 1 for i in range(8)] + [1]
+        for bit in bits:
+            rx_wave.extend([bit] * period)
+        rx_wave.extend([1] * gap)
+
+    tx_trace: List[int] = []
+    bus = 0x7FFFF
+    for cyc in range(len(rx_wave) + 200):
+        p8 = rx_wave[cyc] if cyc < len(rx_wave) else 1
+        c_out, c_oe = chip.step(bus)
+        bus = bench.resolve(cyc, c_out, c_oe, p8 << 8, 1 << 8)
+        tx_trace.append(bus & 1)
+        if chip.fsm.halted:
+            break
+    assert chip.fsm.halted, "REFLEX test did not halt"
+
+    # Decode P0 TX start edges and echoed payloads
+    tx_starts: List[int] = []
+    tx_vals: List[int] = []
+    idx = 1
+    while idx < len(tx_trace) - 10 * period:
+        if tx_trace[idx - 1] == 1 and tx_trace[idx] == 0:
+            tx_starts.append(idx)
+            val = 0
+            for bi in range(8):
+                if tx_trace[idx + period // 2 + (bi + 1) * period]:
+                    val |= 1 << bi
+            tx_vals.append(val)
+            idx += 9 * period + period // 2
+        else:
+            idx += 1
+
+    assert tx_vals == frames, f"REFLEX echoed {list(map(hex, tx_vals))} != {list(map(hex, frames))}"
+    turnarounds = [t_tx - t_rx for t_rx, t_tx in zip(rx_starts, tx_starts)]
+    jitter = max(turnarounds) - min(turnarounds)
+    assert jitter == 0, f"REFLEX jitter {jitter} cycles != 0! turnarounds={turnarounds}"
+
+    # Verify soft_rst_all via SPI CTRL_WRITE 0x02 clears WC1 drive_when_idle & reflex_en
+    _spi_xfer_bytes(chip, [CMD_CTRL_WRITE, 0x02])
+    chip.step(0x7FFFF)
+    assert not chip.wcs[1].drive_when_idle and not chip.reflex_en, "soft_rst_all failed to reset subsystems!"
+
+    # Verify multi-word SPI FIFO0 push (2 words in 1 CS# txn) + multi-word FIFO1 pop (2 words in 1 CS# txn)
+    prog_burst = [
+        (OP_FIFO_PULL, "R0", 0),
+        (OP_FIFO_PULL, "R1", 0),
+        (OP_FIFO_PUSH, "R0", 1),
+        (OP_FIFO_PUSH, "R1", 1),
+        (OP_HALT,),
+    ]
+    chip.fsm.load_program(prog_burst)
+    chip.fsm.halted = True
+    _spi_xfer_bytes(chip, [CMD_FIFO0_PUSH, 0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE, 0xBA, 0xBE])
+    _spi_xfer_bytes(chip, [CMD_CTRL_WRITE, 0x05])
+    for _ in range(100):
+        chip.step(0x7FFFF)
+        if chip.fsm.halted:
+            break
+    assert chip.fsm.halted
+    pop2 = _spi_xfer_bytes(chip, [CMD_FIFO1_POP] + [0] * 8)
+    w0 = (pop2[1] << 24) | (pop2[2] << 16) | (pop2[3] << 8) | pop2[4]
+    w1 = (pop2[5] << 24) | (pop2[6] << 16) | (pop2[7] << 8) | pop2[8]
+    assert (w0, w1) == (0xDEADBEEF, 0xCAFEBABE), f"SPI burst pop {(hex(w0), hex(w1))} mismatch"
+    print(f"  PASS: REFLEX 5-frame turnaround={turnarounds[0]} clks (jitter=0.0 ns!), soft_rst & SPI 2-word burst verified!")
+
+
 def print_budget() -> None:
     chip = ProtocolChip()
     b = chip.estimated_budget()
@@ -939,5 +1169,7 @@ if __name__ == "__main__":
     test_uart_auto_learn_and_decode()
     test_pwm_onewire_and_link_quality()
     test_host_spi_boot_and_exec()
+    test_gapless_manchester_and_nrzi_streaming()
+    test_zero_jitter_reflex_and_soft_rst()
     print_budget()
-    print("\nALL 8 SCENARIO SUITES PASSED!")
+    print("\nALL 10 SCENARIO SUITES PASSED!")

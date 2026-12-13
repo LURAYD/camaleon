@@ -106,6 +106,7 @@ UNIT_WC2 = 2
 UNIT_WC3 = 3
 UNIT_LEARN = 4
 UNIT_CRC = 5
+UNIT_REFLEX = 6
 
 WC_CSR_IDS: Dict[str, int] = {
     "data_pin": 0,
@@ -137,6 +138,7 @@ WC_CSR_IDS: Dict[str, int] = {
     "rx_maj_en": 26,
     "rx_pwm_mode": 27,
     "rx_pwm_inv": 28,
+    "rx_enc": 29,
 }
 WC_CSR_NAMES: Dict[int, str] = {v: k for k, v in WC_CSR_IDS.items()}
 WC_32B_CSRS = {"static_val", "static_mask"}
@@ -159,6 +161,12 @@ CRC_CSR_IDS: Dict[str, int] = {
     "xor_out": 3,      # 32-bit
 }
 CRC_CSR_NAMES: Dict[int, str] = {v: k for k, v in CRC_CSR_IDS.items()}
+
+REFLEX_CSR_IDS: Dict[str, int] = {
+    "ctrl": 0,         # {fwd_payload[2], on_match[1], en[0]}
+    "delay": 1,        # 16-bit deterministic hardware delay cycles
+}
+REFLEX_CSR_NAMES: Dict[int, str] = {v: k for k, v in REFLEX_CSR_IDS.items()}
 
 
 @dataclass
@@ -253,20 +261,35 @@ def _expand_item(ins: Instr, labels: Dict[str, int], resolve_labels: bool) -> Li
         mask = int(args[0])
         val = int(args[1])
         oe = int(args[2])
-        grp = int(args[3]) if len(args) > 3 else 0
-        if grp == 0 and (mask >> 13) != 0 and (mask & 0xFF) == 0:
-            # Convenience: allow P13..P18 bitmask directly
-            grp = 1
-            mask = (mask >> 13) & 0x3F
-            val = (val >> 13) & 0x3F
-            oe = (oe >> 13) & 0x3F
-        return [
-            (BIN_PIN_SET << 27)
-            | ((grp & 1) << 26)
-            | ((mask & 0xFF) << 16)
-            | ((val & 0xFF) << 8)
-            | (oe & 0xFF)
-        ]
+        if len(args) > 3:
+            grp = int(args[3]) & 1
+            return [
+                (BIN_PIN_SET << 27)
+                | (grp << 26)
+                | ((mask & 0xFF) << 16)
+                | ((val & 0xFF) << 8)
+                | (oe & 0xFF)
+            ]
+        has_lo = (mask & 0xFF) != 0
+        has_hi = ((mask >> 13) & 0x3F) != 0
+        out_words: List[int] = []
+        if has_lo or not has_hi:
+            out_words.append(
+                (BIN_PIN_SET << 27)
+                | (0 << 26)
+                | ((mask & 0xFF) << 16)
+                | ((val & 0xFF) << 8)
+                | (oe & 0xFF)
+            )
+        if has_hi:
+            out_words.append(
+                (BIN_PIN_SET << 27)
+                | (1 << 26)
+                | (((mask >> 13) & 0x3F) << 16)
+                | (((val >> 13) & 0x3F) << 8)
+                | (((oe >> 13) & 0x3F) & 0xFF)
+            )
+        return out_words
     if op == OP_PIN_GET:
         rd = _parse_reg(args[0])
         pin_idx = int(args[1]) & 0x1F
@@ -276,6 +299,8 @@ def _expand_item(ins: Instr, labels: Dict[str, int], resolve_labels: bool) -> Li
             unit = UNIT_LEARN
         elif op == OP_CFG_WC and str(args[0]).upper() == "CRC":
             unit = UNIT_CRC
+        elif op == OP_CFG_WC and str(args[0]).upper() == "REFLEX":
+            unit = UNIT_REFLEX
         else:
             unit = int(args[0])
         attr = str(args[1])
@@ -286,6 +311,8 @@ def _expand_item(ins: Instr, labels: Dict[str, int], resolve_labels: bool) -> Li
             csr_id = LEARN_CSR_IDS[attr]
         elif unit == UNIT_CRC:
             csr_id = CRC_CSR_IDS[attr]
+        elif unit == UNIT_REFLEX:
+            csr_id = REFLEX_CSR_IDS[attr]
         else:
             raise ValueError(f"Invalid unit {unit}")
 

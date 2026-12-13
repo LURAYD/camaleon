@@ -39,8 +39,10 @@ from .isa import (
     BIN_WC_READ,
     CRC_CSR_NAMES,
     LEARN_CSR_NAMES,
+    REFLEX_CSR_NAMES,
     UNIT_CRC,
     UNIT_LEARN,
+    UNIT_REFLEX,
     WC_CSR_NAMES,
     OP_ALU,
     OP_APPLY_LEARN,
@@ -166,11 +168,21 @@ class MicroFSM:
                 setattr(wc, attr, v)
             elif attr == "mode":
                 setattr(wc, attr, val32 & 0x7)
-            elif attr in ("clk_src", "rx_start_edge"):
+            elif attr in ("clk_src", "rx_start_edge", "rx_enc"):
                 setattr(wc, attr, val32 & 0x3)
         elif unit == UNIT_LEARN:
             attr = LEARN_CSR_NAMES[csr_id]
             setattr(chip.learn, attr, val32)
+        elif unit == UNIT_REFLEX:
+            attr = REFLEX_CSR_NAMES[csr_id]
+            if attr == "ctrl":
+                chip.reflex_en = bool(val32 & 1)
+                chip.reflex_on_match = bool((val32 >> 1) & 1)
+                chip.reflex_fwd_payload = bool((val32 >> 2) & 1)
+                chip.reflex_pending = False
+                chip.reflex_timer = 0
+            elif attr == "delay":
+                chip.reflex_delay = val32 & 0xFFFF
         elif unit == UNIT_CRC:
             attr = CRC_CSR_NAMES[csr_id]
             crc = chip.crc
@@ -326,13 +338,16 @@ class MicroFSM:
             wc_id = (w >> 25) & 3
             from_fifo = (w >> 24) & 1
             rs = (w >> 22) & 3
+            wc = chip.wcs[wc_id]
+            if wc.has_shadow and wc.active and wc.tx_shadow_valid:
+                return  # Hardware backpressure stall until shadow buffer is consumed
             if from_fifo:
                 if not chip.host_tx_fifo:
                     return  # Stall until FIFO0 has data
                 val = chip.host_tx_fifo.pop(0)
             else:
                 val = self.regs[rs]
-            chip.wcs[wc_id].tx_data = val & chip.wcs[wc_id].data_mask
+            wc.load_tx_word(val)
         elif op == BIN_WC_READ:
             wc_id = (w >> 25) & 3
             dst_kind = (w >> 23) & 3

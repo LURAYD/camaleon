@@ -1,2 +1,5 @@
 cocotb>=1.9.0,<2.0
 pytest>=8.0
+cocotbext-uart==0.1.4
+cocotbext-i2c==0.1.2
+cocotbext-spi==0.5.0

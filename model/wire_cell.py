@@ -3,13 +3,14 @@
 100% single-clock posedge synchronous hardware model.
 Supports:
 - TX, RX, DUPLEX, TX_MIMIC (with STATIC_VAL/STATIC_MASK + FUZZ), RX_MATCH (with error tolerance)
-- On-the-fly bitwise payload extraction & mismatch_cnt accumulation (zero 32-bit popcount/compaction trees)
+- Zero-dead-cycle double-buffered packet streaming via tx_shadow (WC0/WC1)
+- Hardware Manchester IEEE 802.3 RX (+ mid-bit CDR phase lock) & USB NRZI RX (rx_enc)
+- On-the-fly bitwise payload extraction & mismatch_cnt accumulation
 - Optional 3-FF RX majority vote filter (rx_maj_en)
 - PWM / 1-Wire RX pulse-width decoder (rx_pwm_mode, rx_pwm_inv)
 - Dual-split waveform generator (T_SPLIT0, T_SPLIT1) + 16-bit LUT4 line coder
 - Open-drain pin control + generic wait-for-release clock stretching (CLK_SRC=3)
 - External clock edge triggering (CLK_SRC=1 rising / CLK_SRC=2 falling) for SPI/PS2 targets
-- Automatic start-edge arming for asynchronous RX (UART / unknown protocols)
 """
 
 from dataclasses import dataclass
@@ -34,6 +35,11 @@ RX_START_IMMEDIATE = 0
 RX_START_FALLING = 1
 RX_START_RISING = 2
 
+# RX line decoding modes
+RX_ENC_NRZ = 0
+RX_ENC_MANCHESTER = 1
+RX_ENC_NRZI = 2
+
 # Generic LUT4 line-coding constants (index = {raw_bit, prev_bit, phase, state_ff})
 LUT_NRZ = 0xFF00
 LUT_NRZ_INV = 0x00FF
@@ -55,8 +61,8 @@ class WireCell:
     clk_pin: int = PIN_NONE
     open_drain: bool = False
     clk_open_drain: bool = False
-    clk_idle: int = 0       # CPOL
-    cpha: int = 0           # 0: sample on 1st edge, 1: sample on 2nd edge
+    clk_idle: int = 0
+    cpha: int = 0
     mode: int = WC_IDLE
     bit_order: int = 0      # 0 = LSB first, 1 = MSB first
     period: int = 20
@@ -66,28 +72,31 @@ class WireCell:
     clk_src: int = CLK_INTERNAL
     rx_start_edge: int = RX_START_IMMEDIATE
     lut4: int = LUT_NRZ
-    frame_len: int = 8      # 1..32 bits (WC0/1), 1..16 bits (WC2/3)
-    idle_out: int = 1       # Pin level driven when inactive (if driving)
+    frame_len: int = 8
+    idle_out: int = 1
     drive_when_idle: bool = False
 
-    # Static mask & fuzz registers (used by TX_MIMIC / RX_MATCH / APPLY_LEARN)
+    # Static mask & fuzz registers
     static_val: int = 0
     static_mask: int = 0
     err_tol: int = 0
     fuzz_en: bool = False
     fuzz_bit: int = 0
     fuzz_invert: bool = False
-    fuzz_delta: int = 0     # signed timing delta on fuzz_bit
+    fuzz_delta: int = 0
     rx_maj_en: bool = False
     rx_pwm_mode: bool = False
     rx_pwm_inv: bool = False
+    rx_enc: int = RX_ENC_NRZ
 
     # Runtime datapath registers
     active: bool = False
     armed: bool = False
-    tx_data: int = 0        # Payload loaded by Micro-FSM / host
-    rx_raw: int = 0         # Raw captured frame (up to 32 bits)
-    rx_payload: int = 0     # Extracted variable bits (where static_mask == 0)
+    tx_data: int = 0
+    tx_shadow: int = 0
+    tx_shadow_valid: bool = False
+    rx_raw: int = 0
+    rx_payload: int = 0
     mismatch_cnt: int = 0
     match_ok: bool = False
 
@@ -96,22 +105,24 @@ class WireCell:
     payload_idx: int = 0
     rx_pay_idx: int = 0
     timer: int = 0
-    prev_bit: int = 1       # Last line output level (for NRZI)
+    prev_bit: int = 1
     state_ff: int = 0
-    rx_hist: int = 0x3      # 2-bit shift reg for 3-FF RX majority filter
+    rx_hist: int = 0x3
     prev_rx_in: int = 1
     prev_clk_in: int = 0
+    first_half_rx: int = 0
     sampled_this_bit: bool = False
+    resynced_this_bit: bool = False
     in_pulse: bool = False
     stretch_wait_cnt: int = 0
 
-    # Outputs driven this cycle
+    # Combinational drive outputs for current cycle
     out_data: int = 1
     oe_data: int = 0
     out_clk: int = 0
     oe_clk: int = 0
 
-    # Sticky 1-cycle event flags emitted to Micro-FSM
+    # 1-cycle event flags emitted to Micro-FSM
     ev_done: bool = False
     ev_match: bool = False
     ev_err: bool = False
@@ -129,16 +140,59 @@ class WireCell:
     def has_fuzz(self) -> bool:
         return self.cell_id < 2
 
+    @property
+    def has_shadow(self) -> bool:
+        return self.cell_id < 2
+
+    def full_reset(self) -> None:
+        self.data_pin = 0
+        self.rx_pin = 0
+        self.clk_pin = PIN_NONE
+        self.open_drain = False
+        self.clk_open_drain = False
+        self.clk_idle = 0
+        self.cpha = 0
+        self.mode = WC_IDLE
+        self.bit_order = 0
+        self.period = 20
+        self.t_split0 = 10
+        self.t_split1 = 10
+        self.sample_offset = 10
+        self.clk_src = CLK_INTERNAL
+        self.rx_start_edge = RX_START_IMMEDIATE
+        self.lut4 = LUT_NRZ
+        self.frame_len = 8
+        self.idle_out = 1
+        self.drive_when_idle = False
+        self.static_val = 0
+        self.static_mask = 0
+        self.err_tol = 0
+        self.fuzz_en = False
+        self.fuzz_bit = 0
+        self.fuzz_invert = False
+        self.fuzz_delta = 0
+        self.rx_maj_en = False
+        self.rx_pwm_mode = False
+        self.rx_pwm_inv = False
+        self.rx_enc = RX_ENC_NRZ
+        self.tx_data = 0
+        self.tx_shadow = 0
+        self.tx_shadow_valid = False
+        self.reset()
+
     def reset(self) -> None:
         self.active = False
         self.armed = False
+        self.tx_shadow_valid = False
         self.bit_idx = 0
         self.payload_idx = 0
         self.rx_pay_idx = 0
         self.timer = 0
         self.prev_bit = self.idle_out & 1
         self.state_ff = 0
+        self.first_half_rx = 0
         self.sampled_this_bit = False
+        self.resynced_this_bit = False
         self.in_pulse = False
         self.stretch_wait_cnt = 0
         self.ev_done = False
@@ -150,6 +204,15 @@ class WireCell:
         self.mismatch_cnt = 0
         self.match_ok = False
         self._drive_idle()
+
+    def load_tx_word(self, val: int) -> None:
+        v = val & self.data_mask
+        if self.has_shadow and self.active:
+            self.tx_shadow = v
+            self.tx_shadow_valid = True
+        else:
+            self.tx_data = v
+            self.tx_shadow_valid = False
 
     def _drive_idle(self) -> None:
         if self.drive_when_idle and self.mode in (WC_TX, WC_DUPLEX, WC_TX_MIMIC):
@@ -180,6 +243,7 @@ class WireCell:
 
     def start(self, tx_word: int = 0, pin_in: int = 1, clk_in: int = 0) -> None:
         self.tx_data = tx_word & self.data_mask
+        self.tx_shadow_valid = False
         self.rx_raw = 0
         self.rx_payload = 0
         self.mismatch_cnt = 0
@@ -188,7 +252,9 @@ class WireCell:
         self.payload_idx = 0
         self.rx_pay_idx = 0
         self.timer = 0
+        self.first_half_rx = pin_in & 1
         self.sampled_this_bit = False
+        self.resynced_this_bit = False
         self.in_pulse = False
         self.stretch_wait_cnt = 0
         self.rx_hist = 0x3 if (pin_in & 1) else 0x0
@@ -210,10 +276,10 @@ class WireCell:
     def stop(self) -> None:
         self.active = False
         self.armed = False
+        self.tx_shadow_valid = False
         self._drive_idle()
 
     def _current_tx_bit(self) -> Tuple[int, int]:
-        """Return (raw_bit, active_period) for current bit_idx."""
         if self.bit_order == 0:
             logical_idx = self.bit_idx
         else:
@@ -258,7 +324,6 @@ class WireCell:
             self.oe_clk = 1
 
     def _finish_frame(self) -> None:
-        self.active = False
         self.ev_done = True
         if self.mode == WC_RX_MATCH:
             self.match_ok = self.mismatch_cnt <= self.err_tol
@@ -266,10 +331,27 @@ class WireCell:
             self.ev_err = not self.match_ok
         else:
             self.rx_payload = self.rx_raw
-        self._drive_idle()
 
-    def _record_rx_bit(self, sample: int) -> None:
-        """Record 1 RX bit and perform on-the-fly payload compaction & mismatch counting."""
+        # Zero-dead-cycle double-buffered frame chaining!
+        if self.has_shadow and self.tx_shadow_valid and self.mode in (WC_TX, WC_DUPLEX, WC_TX_MIMIC):
+            self.tx_data = self.tx_shadow
+            self.tx_shadow_valid = False
+            self.rx_raw = 0
+            self.rx_payload = 0
+            self.mismatch_cnt = 0
+            self.match_ok = False
+            self.bit_idx = 0
+            self.payload_idx = 0
+            self.rx_pay_idx = 0
+            self.timer = 0
+            self.sampled_this_bit = False
+            self.resynced_this_bit = False
+            self.stretch_wait_cnt = 0
+            self.active = True
+        else:
+            self.active = False
+
+    def _record_rx_bit(self, sample: int, extra_err: bool = False) -> None:
         sample &= 1
         if self.bit_order == 0:
             logical_idx = self.bit_idx
@@ -278,11 +360,14 @@ class WireCell:
         if sample:
             self.rx_raw = (self.rx_raw | (1 << logical_idx)) & self.data_mask
 
+        if extra_err:
+            self.mismatch_cnt = min(63, self.mismatch_cnt + 1)
+
         if self.mode == WC_RX_MATCH:
             is_stat = (self.static_mask >> logical_idx) & 1
             exp_val = (self.static_val >> logical_idx) & 1
             if is_stat:
-                if sample != exp_val:
+                if sample != exp_val and not extra_err:
                     self.mismatch_cnt = min(63, self.mismatch_cnt + 1)
             else:
                 if self.bit_order == 0:
@@ -297,16 +382,17 @@ class WireCell:
             logical_idx = self.bit_idx if self.bit_order == 0 else (self.frame_len - 1) - self.bit_idx
             if not ((self.static_mask >> logical_idx) & 1):
                 self.payload_idx += 1
-        self.prev_bit = last_line_val & 1
+        if not (self.mode in (WC_RX, WC_RX_MATCH) and self.rx_enc == RX_ENC_NRZI):
+            self.prev_bit = last_line_val & 1
         self.bit_idx += 1
         self.timer = 0
         self.sampled_this_bit = False
+        self.resynced_this_bit = False
         self.stretch_wait_cnt = 0
         if self.bit_idx >= self.frame_len:
             self._finish_frame()
 
     def step(self, pins_in_sync: int) -> Dict[int, Tuple[int, int]]:
-        """Advance 1 clock cycle. Returns {pin_idx: (out_val, oe)} driven by this cell."""
         self.ev_done = False
         self.ev_match = False
         self.ev_err = False
@@ -329,7 +415,6 @@ class WireCell:
         if rx_rising or rx_falling:
             self.ev_edge = True
 
-        # Handle armed asynchronous RX waiting for start edge
         if self.armed:
             self._drive_idle()
             triggered = (
@@ -343,24 +428,27 @@ class WireCell:
                 self.active = True
                 self.bit_idx = 0
                 self.sampled_this_bit = False
+                self.resynced_this_bit = False
+                self.first_half_rx = rx_in
                 if self.rx_pwm_mode:
                     self.in_pulse = True
                     self.timer = 1
                 else:
                     self.timer = 0
-            return self._pack_drives()
+            return self._pack_drives(was_active=False)
 
         if not self.active:
             self._drive_idle()
             self.prev_rx_in = rx_in
             self.prev_clk_in = clk_in
-            return self._pack_drives()
+            return self._pack_drives(was_active=False)
 
-        # --- PWM / 1-WIRE RX PULSE-WIDTH DECODER ---
+        # Active during this cycle -> drive pins combinationally from current bit before advancing!
         if self.mode in (WC_RX, WC_RX_MATCH) and self.rx_pwm_mode:
             self.out_data = 0
             self.oe_data = 0
             self.oe_clk = 0
+            drives = self._pack_drives(was_active=True)
             idle_lvl = self.idle_out & 1
             if not self.in_pulse:
                 if rx_in != idle_lvl and self.prev_rx_in == idle_lvl:
@@ -378,9 +466,8 @@ class WireCell:
 
             self.prev_rx_in = rx_in
             self.prev_clk_in = clk_in
-            return self._pack_drives()
+            return drives
 
-        # --- EXTERNAL CLOCK MODES (SPI Target / PS2) ---
         if self.clk_src in (CLK_EXT_RISING, CLK_EXT_FALLING):
             sample_edge = clk_rising if self.clk_src == CLK_EXT_RISING else clk_falling
             shift_edge = clk_falling if self.clk_src == CLK_EXT_RISING else clk_rising
@@ -392,6 +479,7 @@ class WireCell:
             else:
                 self.oe_data = 0
             self.oe_clk = 0
+            drives = self._pack_drives(was_active=True)
 
             if self.cpha == 0:
                 if sample_edge:
@@ -410,9 +498,9 @@ class WireCell:
 
             self.prev_rx_in = rx_in
             self.prev_clk_in = clk_in
-            return self._pack_drives()
+            return drives
 
-        # --- INTERNAL TIMER MODES (UART, SPI Master, I2C Master, WS2812, Manchester, 1-Wire) ---
+        # --- INTERNAL TIMER MODES ---
         raw_bit, eff_period = self._current_tx_bit()
         split = self.t_split1 if raw_bit else self.t_split0
         phase = 1 if self.timer >= split else 0
@@ -430,6 +518,8 @@ class WireCell:
         else:
             self.oe_clk = 0
 
+        drives = self._pack_drives(was_active=True)
+
         stalled = False
         if self.clk_src == CLK_INTERNAL_STRETCH and self.clk_pin != PIN_NONE and self.clk_open_drain:
             if clk_want == 1:
@@ -440,31 +530,55 @@ class WireCell:
             else:
                 self.stretch_wait_cnt = 0
 
-        if not stalled and self.mode in (WC_RX, WC_DUPLEX, WC_RX_MATCH):
-            if not self.sampled_this_bit and self.timer >= self.sample_offset:
-                self._record_rx_bit(rx_in)
-                self.sampled_this_bit = True
-
         if not stalled:
-            self.timer += 1
+            if self.timer == (self.t_split0 >> 1):
+                self.first_half_rx = rx_in
+
+            if self.mode in (WC_RX, WC_DUPLEX, WC_RX_MATCH):
+                if not self.sampled_this_bit and self.timer >= self.sample_offset:
+                    if self.rx_enc == RX_ENC_MANCHESTER:
+                        viol = (self.first_half_rx == rx_in)
+                        self._record_rx_bit(rx_in, extra_err=viol)
+                    elif self.rx_enc == RX_ENC_NRZI:
+                        dec = 1 if (rx_in == self.prev_bit) else 0
+                        self.prev_bit = rx_in
+                        self._record_rx_bit(dec)
+                    else:
+                        self._record_rx_bit(rx_in)
+                    self.sampled_this_bit = True
+
+            # Mid-bit Manchester CDR phase re-centering (±1 tick tolerance around t_split0)
+            if (
+                self.rx_enc == RX_ENC_MANCHESTER
+                and self.mode in (WC_RX, WC_RX_MATCH)
+                and (rx_rising or rx_falling)
+                and not self.resynced_this_bit
+                and self.t_split0 >= 2
+                and abs(self.timer - self.t_split0) <= 1
+            ):
+                self.timer = self.t_split0 + 1
+                self.resynced_this_bit = True
+            else:
+                self.timer += 1
+
             if self.timer >= eff_period:
                 self._advance_bit_index(line_val)
 
         self.prev_rx_in = rx_in
         self.prev_clk_in = clk_in
-        return self._pack_drives()
+        return drives
 
-    def _pack_drives(self) -> Dict[int, Tuple[int, int]]:
-        """Return {pin_idx: (out_val, oe)} for every pin currently owned by this WireCell."""
+    def _pack_drives(self, was_active: bool = False) -> Dict[int, Tuple[int, int]]:
         drives: Dict[int, Tuple[int, int]] = {}
+        act = was_active or self.active
         owns_data = (
             self.data_pin != PIN_NONE
-            and (self.active or self.drive_when_idle)
+            and (act or self.drive_when_idle)
             and self.mode in (WC_TX, WC_DUPLEX, WC_TX_MIMIC)
         )
         owns_clk = (
             self.clk_pin != PIN_NONE
-            and (self.active or self.drive_when_idle)
+            and (act or self.drive_when_idle)
             and self.clk_src in (CLK_INTERNAL, CLK_INTERNAL_STRETCH)
         )
         if owns_data:
