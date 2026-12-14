@@ -97,6 +97,8 @@ class WireCell:
     tx_shadow_valid: bool = False
     rx_raw: int = 0
     rx_payload: int = 0
+    rx_unread: bool = False
+    rx_lost: bool = False
     mismatch_cnt: int = 0
     match_ok: bool = False
 
@@ -203,6 +205,8 @@ class WireCell:
         self.rx_payload = 0
         self.mismatch_cnt = 0
         self.match_ok = False
+        self.rx_unread = False
+        self.rx_lost = False
         self._drive_idle()
 
     def load_tx_word(self, val: int) -> None:
@@ -242,6 +246,8 @@ class WireCell:
             self.oe_clk = 0
 
     def start(self, tx_word: int = 0, pin_in: int = 1, clk_in: int = 0) -> None:
+        self.rx_lost |= self.rx_unread
+        self.rx_unread = False
         self.tx_data = tx_word & self.data_mask
         self.tx_shadow_valid = False
         self.rx_raw = 0
@@ -297,7 +303,7 @@ class WireCell:
         if self.has_fuzz and self.fuzz_en and logical_idx == self.fuzz_bit:
             if self.fuzz_invert:
                 raw_bit ^= 1
-            eff_period = max(2, self.period + self.fuzz_delta)
+            eff_period = min(0xFFFF, max(2, self.period + self.fuzz_delta))
 
         return raw_bit & 1, eff_period
 
@@ -324,6 +330,8 @@ class WireCell:
             self.oe_clk = 1
 
     def _finish_frame(self) -> None:
+        self.rx_lost |= self.rx_unread
+        self.rx_unread = self.mode in (WC_RX, WC_RX_MATCH, WC_DUPLEX)
         self.ev_done = True
         if self.mode == WC_RX_MATCH:
             self.match_ok = self.mismatch_cnt <= self.err_tol
@@ -336,8 +344,7 @@ class WireCell:
         if self.has_shadow and self.tx_shadow_valid and self.mode in (WC_TX, WC_DUPLEX, WC_TX_MIMIC):
             self.tx_data = self.tx_shadow
             self.tx_shadow_valid = False
-            self.rx_raw = 0
-            self.rx_payload = 0
+            self.rx_raw = 0  # rx_payload holds the completed frame
             self.mismatch_cnt = 0
             self.match_ok = False
             self.bit_idx = 0

@@ -3,7 +3,7 @@ SIM ?= icarus
 FST ?= -fst
 TOPLEVEL_LANG ?= verilog
 SRC_DIR = $(PWD)/../src
-PROJECT_SOURCES = project.v iscpe_sram.v iscpe_fifo.v iscpe_crc.v iscpe_wire_cell.v iscpe_learn.v iscpe_micro_fsm.v iscpe_host_spi.v
+PROJECT_SOURCES = project.v iscpe_sram.v iscpe_fifo.v iscpe_crc.v iscpe_wire_cell.v iscpe_learn.v iscpe_affine.v iscpe_micro_fsm.v iscpe_host_spi.v
 
 SRAM_MODELS = $(PWD)/ihp_sram/RM_IHPSG13_1P_512x32_c2_bm_bist.v
 VERILOG_SOURCES += $(SRAM_MODELS)

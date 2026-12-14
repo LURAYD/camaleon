@@ -66,12 +66,12 @@ module iscpe_learn (
   reg        clean_sig2;
   reg        prev_in;
   reg        prev_in2;
-  reg [15:0] pulse_timer;
+  // CAL and CAPTURE share one timer. Maximum idle gap is 65535 << 4.
+  reg [19:0] since_edge;
   reg [ 5:0] valid_pulses;
 
   reg        in_frame;
   reg [15:0] sample_timer;
-  reg [15:0] since_edge;
   reg [ 5:0] bit_idx;
   reg [ 5:0] last_active_bit;
   reg [31:0] cur_frame;
@@ -109,7 +109,8 @@ module iscpe_learn (
     end
   end
 
-  wire [15:0] pulse_w_now = pulse_timer + 16'd1;
+  wire [19:0] elapsed = (&since_edge) ? since_edge : since_edge + 20'd1;
+  wire [15:0] pulse_w_now = elapsed[15:0];
 
   // 4-bin histogram insertion combinational helper
   reg [1:0]  ins_action; // 0=none, 1=update, 2=insert_empty, 3=replace_worst
@@ -170,8 +171,8 @@ module iscpe_learn (
   wire [ 2:0] eop_sh      = (eop_mult <= 4'd2) ? 3'd1 :
                             (eop_mult <= 4'd4) ? 3'd2 :
                             (eop_mult <= 4'd8) ? 3'd3 : 3'd4;
-  wire [15:0] eop_gap_cal = cand_t_min << eop_sh;
-  wire [15:0] eop_gap_cap = t_min << eop_sh;
+  wire [19:0] eop_gap_cal = {4'd0, cand_t_min} << eop_sh;
+  wire [19:0] eop_gap_cap = {4'd0, t_min} << eop_sh;
   wire [15:0] half_t      = (t_min[15:1] == 15'd0) ? 16'd1 : {1'b0, t_min[15:1]};
   wire [ 2:0] next_maj    = {maj_buf[1:0], sig1};
   wire        maj_bit     = (next_maj[0] & next_maj[1]) | (next_maj[0] & next_maj[2]) | (next_maj[1] & next_maj[2]);
@@ -179,7 +180,7 @@ module iscpe_learn (
   wire        do_sample   = (sample_timer == half_t) && (bit_idx < 6'd32);
   wire [ 5:0] bit_idx_p1  = do_sample ? (bit_idx + 6'd1) : bit_idx;
   wire [ 5:0] last_act_nx = (do_sample && (maj_bit != idle_lvl)) ? bit_idx : last_active_bit;
-  wire [15:0] since_nx    = edge1 ? 16'd0 : (since_edge + 16'd1);
+  wire [19:0] since_nx    = edge1 ? 20'd0 : elapsed;
   wire        eof_now     = ((sig1 == idle_lvl) && (since_nx >= eop_gap_cap)) || (bit_idx >= 6'd32);
 
   wire [ 6:0] eff_raw     = {1'b0, last_act_nx} + 7'd1 + {5'd0, trailing_idle_bits};
@@ -221,12 +222,11 @@ module iscpe_learn (
       clean_sig2         <= 1'b1;
       prev_in            <= 1'b1;
       prev_in2           <= 1'b1;
-      pulse_timer        <= 16'd0;
       valid_pulses       <= 6'd0;
 
       in_frame           <= 1'b0;
       sample_timer       <= 16'd0;
-      since_edge         <= 16'd0;
+      since_edge         <= 20'd0;
       bit_idx            <= 6'd0;
       last_active_bit    <= 6'd0;
       cur_frame          <= 32'd0;
@@ -268,11 +268,10 @@ module iscpe_learn (
         frames_captured <= 4'd0;
         prev_in         <= s_init1;
         prev_in2        <= s_init2;
-        pulse_timer     <= 16'd0;
         valid_pulses    <= 6'd0;
         in_frame        <= 1'b0;
         sample_timer    <= 16'd0;
-        since_edge      <= 16'd0;
+        since_edge      <= 20'd0;
         bit_idx         <= 6'd0;
         last_active_bit <= 6'd0;
         cur_frame       <= 32'd0;
@@ -286,15 +285,16 @@ module iscpe_learn (
         prev_in2     <= sig2;
 
         if ((state == ST_CAPTURE) && (pin_secondary != PIN_NONE) && (resp_delay == 16'd0)) begin
-          if (edge2 && in_frame && (sig1 == idle_lvl) && (since_edge > 16'd0)) begin
-            resp_delay <= since_edge + 16'd1;
+          if (edge2 && in_frame && (sig1 == idle_lvl) && (since_edge > 20'd0)) begin
+            resp_delay <= (|elapsed[19:16]) ? 16'hffff : elapsed[15:0];
           end
         end
 
         if (state == ST_CAL) begin
           if (edge1) begin
-            pulse_timer <= 16'd0;
-            if (pulse_w_now >= {12'd0, glitch_min}) begin
+            since_edge <= 20'd0;
+            // Longer pulses cannot be represented in a histogram bin.
+            if (!(|elapsed[19:16]) && (pulse_w_now >= {12'd0, glitch_min})) begin
               if (valid_pulses < 6'd63) begin
                 valid_pulses <= valid_pulses + 6'd1;
               end
@@ -309,13 +309,14 @@ module iscpe_learn (
               end
             end
           end else begin
-            pulse_timer <= pulse_w_now;
-            if ((cand_t_min > 16'd0) && (valid_pulses >= cal_edges_target) && (pulse_w_now >= eop_gap_cal)) begin
+            if ((cand_t_min > 16'd0) && (valid_pulses >= cal_edges_target) && (elapsed >= eop_gap_cal)) begin
               t_min      <= cand_t_min;
               idle_lvl   <= sig1;
               state      <= ST_CAPTURE;
               in_frame   <= 1'b0;
-              since_edge <= 16'd0;
+              since_edge <= 20'd0;
+            end else begin
+              since_edge <= elapsed;
             end
           end
         end else begin
@@ -325,7 +326,7 @@ module iscpe_learn (
             if (edge1 && (sig1 != idle_lvl)) begin
               in_frame        <= 1'b1;
               sample_timer    <= 16'd0;
-              since_edge      <= 16'd0;
+              since_edge      <= 20'd0;
               bit_idx         <= 6'd0;
               last_active_bit <= 6'd0;
               cur_frame       <= idle_lvl ? 32'hFFFF_FFFF : 32'd0;

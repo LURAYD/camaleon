@@ -25,6 +25,8 @@ module iscpe_host_spi (
     input  wire        fsm_halted,
     input  wire [ 8:0] fsm_pc,
     input  wire        learn_done,
+    input  wire [ 2:0] status_flags,
+    input  wire [31:0] aff_status,
     input  wire        fifo0_full,
     input  wire        fifo1_empty,
     input  wire        fifo2_empty,
@@ -33,14 +35,14 @@ module iscpe_host_spi (
     output reg         host_sram_wen,
     output reg         host_sram_ren,
     output reg  [ 8:0] host_sram_addr,
-    output reg  [31:0] host_sram_wdata,
+    output wire [31:0] host_sram_wdata,
     input  wire [31:0] sram_rdata,
 
     // FIFOs
     output reg         fifo0_push,
-    output reg  [31:0] fifo0_din,
+    output wire [31:0] fifo0_din,
     output reg         fifo3_push,
-    output reg  [31:0] fifo3_din,
+    output wire [31:0] fifo3_din,
     output reg         fifo1_pop,
     input  wire [31:0] fifo1_dout,
     output reg         fifo2_pop,
@@ -63,6 +65,7 @@ module iscpe_host_spi (
   localparam [7:0] CMD_FIFO1_POP   = 8'h30;
   localparam [7:0] CMD_FIFO2_POP   = 8'h31;
   localparam [7:0] CMD_LEARN_READ  = 8'h40;
+  localparam [7:0] CMD_AFFINE_READ = 8'h41;
 
   reg       sck_s1, sck_s2, sck_prev;
   reg       mosi_s1, mosi_s2;
@@ -74,7 +77,12 @@ module iscpe_host_spi (
   reg [11:0] byte_idx;
   reg [7:0]  cur_cmd;
   reg [8:0]  addr_reg;
+  // The final received byte and its write strobe are registered together.
+  // Each consumer sees the complete word on the following rising edge.
   reg [31:0] word_acc;
+  assign host_sram_wdata = word_acc;
+  assign fifo0_din = word_acc;
+  assign fifo3_din = word_acc;
   reg        sram_rd_dly;
 
   wire cs_falling  = (csn_prev == 1'b1) && (csn_s2 == 1'b0);
@@ -82,7 +90,7 @@ module iscpe_host_spi (
   wire sck_falling = (sck_prev == 1'b1) && (sck_s2 == 1'b0);
 
   wire [7:0]  new_rx_byte = {rx_shift[6:0], mosi_s2};
-  wire [7:0]  status_byte = {fsm_halted, learn_done, !fifo1_empty, !fifo2_empty, fifo0_full, 3'b000};
+  wire [7:0]  status_byte = {fsm_halted, learn_done, !fifo1_empty, !fifo2_empty, fifo0_full, status_flags};
   wire [7:0]  active_cmd  = (byte_idx == 12'd0) ? new_rx_byte : cur_cmd;
   wire [11:0] next_bidx   = byte_idx + 12'd1;
   wire [1:0]  pop_sub     = next_bidx[1:0] - 2'd1;
@@ -114,11 +122,8 @@ module iscpe_host_spi (
       host_sram_wen   <= 1'b0;
       host_sram_ren   <= 1'b0;
       host_sram_addr  <= 9'd0;
-      host_sram_wdata <= 32'd0;
       fifo0_push      <= 1'b0;
-      fifo0_din       <= 32'd0;
       fifo3_push      <= 1'b0;
-      fifo3_din       <= 32'd0;
       fifo1_pop       <= 1'b0;
       fifo2_pop       <= 1'b0;
     end else begin
@@ -189,7 +194,6 @@ module iscpe_host_spi (
                   if (((byte_idx - 12'd3) & 12'd3) == 12'd3) begin
                     host_sram_wen   <= 1'b1;
                     host_sram_addr  <= addr_reg;
-                    host_sram_wdata <= {word_acc[23:0], new_rx_byte};
                     addr_reg        <= addr_reg + 9'd1;
                   end
                 end
@@ -207,14 +211,12 @@ module iscpe_host_spi (
                 word_acc <= {word_acc[23:0], new_rx_byte};
                 if (((byte_idx - 12'd1) & 12'd3) == 12'd3) begin
                   fifo0_push <= 1'b1;
-                  fifo0_din  <= {word_acc[23:0], new_rx_byte};
                 end
               end
               CMD_FIFO3_PUSH: begin
                 word_acc <= {word_acc[23:0], new_rx_byte};
                 if (((byte_idx - 12'd1) & 12'd3) == 12'd3) begin
                   fifo3_push <= 1'b1;
-                  fifo3_din  <= {word_acc[23:0], new_rx_byte};
                 end
               end
               default: ;
@@ -261,6 +263,19 @@ module iscpe_host_spi (
                   end
                   2'd2: tx_shift <= word_acc[15:8];
                   2'd3: tx_shift <= word_acc[7:0];
+                endcase
+              end
+              CMD_AFFINE_READ: begin
+                // Snapshot once. Later bytes must belong to the same operation.
+                case (next_bidx)
+                  12'd1: begin
+                    word_acc <= aff_status;
+                    tx_shift <= aff_status[31:24];
+                  end
+                  12'd2: tx_shift <= word_acc[23:16];
+                  12'd3: tx_shift <= word_acc[15:8];
+                  12'd4: tx_shift <= word_acc[7:0];
+                  default: tx_shift <= 0;
                 endcase
               end
               CMD_LEARN_READ: begin

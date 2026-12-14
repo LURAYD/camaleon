@@ -8,7 +8,8 @@
 module iscpe_fifo #(
     parameter DEPTH = 8,
     parameter WIDTH = 32,
-    parameter ADDR_W = 3
+    parameter ADDR_W = 3,
+    parameter REGISTERED_PRODUCER = 0
 ) (
     input  wire              clk,
     input  wire              rst_n,
@@ -31,11 +32,17 @@ module iscpe_fifo #(
   localparam [ADDR_W-1:0] LAST_PTR = DEPTH[ADDR_W-1:0] - ADDR_ONE;
 
   assign empty = (count == {(ADDR_W+1){1'b0}});
-  assign full  = (count == DEPTH[ADDR_W:0]);
+  wire full_now = (count == DEPTH[ADDR_W:0]);
   assign dout  = mem[rd_ptr];
 
-  wire do_push = push && !full;
+  wire do_push = push && !full_now;
   wire do_pop  = pop && !empty;
+
+  // The FSM issues a registered push for the following edge. Reserve the
+  // current push and credit a simultaneous pop when checking the next issue.
+  wire last_free = (count == (DEPTH[ADDR_W:0] - CNT_ONE));
+  assign full = (REGISTERED_PRODUCER != 0)
+              ? (!do_pop && (full_now || (push && last_free))) : full_now;
 
   integer i;
   always @(posedge clk) begin

@@ -39,6 +39,7 @@ OP_JMP = "JMP"
 OP_DJNZ = "DJNZ"
 OP_CALL = "CALL"
 OP_RET = "RET"
+OP_OBSERVE = "OBSERVE"
 
 # ---------------------------------------------------------------------------
 # Binary 5-bit Opcodes (instr[31:27])
@@ -67,6 +68,7 @@ BIN_JMP = 0x14
 BIN_DJNZ = 0x15
 BIN_CALL = 0x16
 BIN_RET = 0x17
+BIN_OBSERVE = 0x18
 
 ALU_SUBOPS: Dict[str, int] = {
     "ADD": 0,
@@ -107,6 +109,9 @@ UNIT_WC3 = 3
 UNIT_LEARN = 4
 UNIT_CRC = 5
 UNIT_REFLEX = 6
+UNIT_AFFINE = 7
+AFF_OFF, AFF_TRAIN, AFF_CHECK, AFF_RESPOND = range(4)
+AFFINE_CSR_IDS = {"mode": 0, "cycles": 1, "ack": 2}
 
 WC_CSR_IDS: Dict[str, int] = {
     "data_pin": 0,
@@ -301,6 +306,8 @@ def _expand_item(ins: Instr, labels: Dict[str, int], resolve_labels: bool) -> Li
             unit = UNIT_CRC
         elif op == OP_CFG_WC and str(args[0]).upper() == "REFLEX":
             unit = UNIT_REFLEX
+        elif op == OP_CFG_WC and str(args[0]).upper() == "AFFINE":
+            unit = UNIT_AFFINE
         else:
             unit = int(args[0])
         attr = str(args[1])
@@ -313,6 +320,8 @@ def _expand_item(ins: Instr, labels: Dict[str, int], resolve_labels: bool) -> Li
             csr_id = CRC_CSR_IDS[attr]
         elif unit == UNIT_REFLEX:
             csr_id = REFLEX_CSR_IDS[attr]
+        elif unit == UNIT_AFFINE:
+            csr_id = AFFINE_CSR_IDS[attr]
         else:
             raise ValueError(f"Invalid unit {unit}")
 
@@ -442,6 +451,8 @@ def _expand_item(ins: Instr, labels: Dict[str, int], resolve_labels: bool) -> Li
     if op == OP_CALL:
         target = res_lbl(args[0]) & 0x1FF
         return [(BIN_CALL << 27) | target]
+    if op == OP_OBSERVE:
+        return [BIN_OBSERVE << 27]
     if op == OP_RET:
         return [BIN_RET << 27]
 
@@ -484,6 +495,8 @@ def assemble_to_words(program: List[Any]) -> List[int]:
 def disassemble_word(w: int) -> str:
     """Human-readable disassembler for debugging 32-bit SRAM words."""
     op = (w >> 27) & 0x1F
+    if op == BIN_OBSERVE:
+        return "OBSERVE"
     if op == BIN_NOP:
         return "NOP"
     if op == BIN_HALT:

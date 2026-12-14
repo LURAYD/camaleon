@@ -18,25 +18,44 @@ jobs:
       - name: Install Python packages
         run: pip install -r test/requirements.txt
 
-      - name: Run Python golden model suites (10/10)
+      - name: Run Python golden model suites
         run: python3 tests/test_scenarios.py
 
-      - name: Run 18-mutant hardware fault-injection suite
+      - name: Check the affine model and compare the RTL core to a subset oracle
+        run: |
+          python3 tests/test_affine.py
+          python3 tests/test_auto_reply.py
+          python3 tests/test_affine_core.py
+          iverilog -g2005 -s tb_affine_control -o "$RUNNER_TEMP/affine.vvp" src/iscpe_affine.v test/tb_affine_control.v
+          vvp "$RUNNER_TEMP/affine.vvp"
+
+      - name: Compare against 256x8 table baseline and run drift/EMI/ambiguity benchmark
+        run: |
+          iverilog -g2005 -s tb_table_compare -o "$RUNNER_TEMP/table_cmp.vvp" src/iscpe_affine.v test/table_baseline.v test/tb_table_baseline.v
+          vvp "$RUNNER_TEMP/table_cmp.vvp"
+          python3 tests/benchmark_comparison.py
+
+      - name: Run 18 mutations of the Python model
         run: python3 tests/test_mutants.py
 
-      - name: Run cocotb RTL tests (9/9)
+      - name: Check FUZZ and LEARN timer boundaries
+        run: |
+          iverilog -g2005 -s tb_bounds -o "$RUNNER_TEMP/bounds.vvp" src/iscpe_wire_cell.v src/iscpe_learn.v test/tb_bounds.v
+          vvp "$RUNNER_TEMP/bounds.vvp"
+
+      - name: Run cocotb RTL tests
         run: |
           cd test
           make clean
           make
-          python3 -c "import xml.etree.ElementTree as ET, sys; r=ET.parse('results.xml').getroot(); tests=len(list(r.iter('testcase'))); errs=len(list(r.iter('failure')))+len(list(r.iter('error'))); print(f'cocotb RTL: {tests} tests, {errs} failures/errors'); sys.exit(1 if tests==0 or errs>0 else 0)"
+          python3 -c "import xml.etree.ElementTree as ET, sys; r=ET.parse('results.xml').getroot(); tests=len(list(r.iter('testcase'))); errs=len(list(r.iter('failure')))+len(list(r.iter('error'))); skips=len(list(r.iter('skipped'))); print(f'cocotb RTL: {tests} tests, {errs} failures/errors, {skips} skipped'); sys.exit(1 if tests<25 or errs or skips else 0)"
 
       - name: Run third-party cocotbext protocol oracle tests (UART/SPI/I2C)
         run: |
           cd test/oracle
           make clean
           make
-          python3 -c "import xml.etree.ElementTree as ET, sys; r=ET.parse('results.xml').getroot(); tests=len(list(r.iter('testcase'))); errs=len(list(r.iter('failure')))+len(list(r.iter('error'))); print(f'cocotbext oracles: {tests} tests, {errs} failures/errors'); sys.exit(1 if tests==0 or errs>0 else 0)"
+          python3 -c "import xml.etree.ElementTree as ET, sys; r=ET.parse('results.xml').getroot(); tests=len(list(r.iter('testcase'))); errs=len(list(r.iter('failure')))+len(list(r.iter('error'))); skips=len(list(r.iter('skipped'))); print(f'cocotbext oracles: {tests} tests, {errs} failures/errors, {skips} skipped'); sys.exit(1 if tests<4 or errs or skips else 0)"
 
       - name: Upload test results
         if: always()

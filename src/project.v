@@ -72,7 +72,7 @@ module tt_um_lurayd_camaleon (
 
   wire        fifo1_push_fsm, fifo1_pop_spi, fifo1_empty, fifo1_full;
   wire [31:0] fifo1_din_fsm, fifo1_dout;
-  iscpe_fifo #(.DEPTH(8), .WIDTH(32), .ADDR_W(3)) u_fifo1 (
+  iscpe_fifo #(.DEPTH(8), .WIDTH(32), .ADDR_W(3), .REGISTERED_PRODUCER(1)) u_fifo1 (
       .clk(clk), .rst_n(rst_n), .soft_rst(soft_rst_all),
       .push(fifo1_push_fsm), .din(fifo1_din_fsm),
       .pop(fifo1_pop_spi), .dout(fifo1_dout),
@@ -81,7 +81,7 @@ module tt_um_lurayd_camaleon (
 
   wire        fifo2_push_fsm, fifo2_pop_spi, fifo2_empty, fifo2_full;
   wire [31:0] fifo2_din_fsm, fifo2_dout;
-  iscpe_fifo #(.DEPTH(8), .WIDTH(32), .ADDR_W(3)) u_fifo2 (
+  iscpe_fifo #(.DEPTH(8), .WIDTH(32), .ADDR_W(3), .REGISTERED_PRODUCER(1)) u_fifo2 (
       .clk(clk), .rst_n(rst_n), .soft_rst(soft_rst_all),
       .push(fifo2_push_fsm), .din(fifo2_din_fsm),
       .pop(fifo2_pop_spi), .dout(fifo2_dout),
@@ -178,7 +178,16 @@ module tt_um_lurayd_camaleon (
   wire [ 5:0] wc_err    [0:3];
   wire [ 3:0] wc_match_ok, wc_ev_done, wc_ev_match, wc_ev_err, wc_ev_edge;
 
-  // 0.0 ns Jitter Pure-Hardware Autonomous Reflex Transponder (UNIT_REFLEX: WC0 -> WC1)
+  wire [3:0] wc_tx_ready, wc_rx_lost, wc_rx_read;
+  wire wc_read_raw;
+  wire [3:0] wc_byte_match, wc_affine_tx;
+  wire aff_enabled, aff_reserve, aff_tx, aff_fire, aff_result, aff_error;
+  wire [7:0] aff_payload;
+  wire [31:0] aff_status;
+  wire aff_cfg = csr_wr && (csr_unit == 3'd7);
+  wire aff_control = aff_cfg && (csr_id == 0);
+
+  // Autonomous Reflex Transponder (UNIT_REFLEX: WC0 -> WC1)
   reg        reflex_en;
   reg        reflex_on_match;
   reg        reflex_fwd_pay;
@@ -187,11 +196,23 @@ module tt_um_lurayd_camaleon (
   reg [15:0] reflex_timer;
   reg [31:0] reflex_latched_pay;
 
-  wire        reflex_ev      = reflex_on_match ? wc_ev_match[0] : wc_ev_done[0];
-  wire        reflex_trig    = reflex_en && reflex_ev;
-  wire        reflex_fire    = (reflex_trig && (reflex_delay == 16'd0)) ||
-                               (!reflex_trig && reflex_pending && (reflex_timer <= 16'd1));
-  wire [31:0] reflex_pay_mux = reflex_trig ? wc_rx_pay[0] : reflex_latched_pay;
+  // A registered WC1 command already in flight wins. A newly accepted
+  // request reserves WC1 before the FSM can issue the next command.
+  reg reflex_tx;
+  reg reflex_rejected;
+  reg rx_overrun;
+  wire reflex_cfg = csr_wr && (csr_unit == 3'd6);
+  wire reflex_ctrl_wr = reflex_cfg && !csr_id[0];
+  wire wc1_cmd = wc_start_mask[1] || wc_stop_mask[1] || wc_load_mask[1] ||
+                 apply_learn_mask[1] || (csr_wr && (csr_unit == 3'd1));
+  wire reflex_trig = !aff_enabled && !aff_control && reflex_en && (reflex_on_match ? wc_ev_match[0] : wc_ev_done[0]);
+  wire reflex_active = reflex_tx && !wc_ev_done[1];
+  wire reflex_accept = reflex_trig && !reflex_ctrl_wr && !reflex_pending &&
+                       !reflex_active && wc_tx_ready[1] && !wc1_cmd;
+  wire wc1_reserved = reflex_accept || reflex_pending || reflex_active || aff_reserve;
+  wire reflex_due = reflex_pending && (reflex_timer == 16'd1);
+  wire reflex_fire = !reflex_ctrl_wr && (reflex_due || (reflex_accept && (reflex_delay == 0)));
+  wire [31:0] reflex_pay_mux = reflex_pending ? reflex_latched_pay : wc_rx_pay[0];
 
   always @(posedge clk) begin
     if (!rst_n || soft_rst_all) begin
@@ -202,33 +223,48 @@ module tt_um_lurayd_camaleon (
       reflex_pending     <= 1'b0;
       reflex_timer       <= 16'd0;
       reflex_latched_pay <= 32'd0;
-    end else if (csr_wr && (csr_unit == 3'd6)) begin
-      if (csr_id[0] == 1'b0) begin
+      reflex_tx          <= 1'b0;
+      reflex_rejected    <= 1'b0;
+      rx_overrun         <= 1'b0;
+    end else begin
+      reflex_tx <= reflex_fire || reflex_active;
+      if ((reflex_trig && !reflex_accept) || (reflex_ctrl_wr && reflex_pending))
+        reflex_rejected <= 1'b1;
+      if (|wc_rx_lost) rx_overrun <= 1'b1;
+
+      // A delay write only affects future accepts. CTRL explicitly cancels
+      // a pending reply, including on its deadline, and leaves live TX intact.
+      if (reflex_cfg && csr_id[0]) reflex_delay <= csr_cfg16;
+      if (reflex_ctrl_wr) begin
         reflex_en       <= csr_cfg16[0];
         reflex_on_match <= csr_cfg16[1];
         reflex_fwd_pay  <= csr_cfg16[2];
         reflex_pending  <= 1'b0;
         reflex_timer    <= 16'd0;
-      end else begin
-        reflex_delay <= csr_cfg16;
-      end
-    end else if (reflex_trig) begin
-      if (reflex_delay == 16'd0) begin
-        reflex_pending <= 1'b0;
-      end else begin
+      end else if (reflex_pending) begin
+        reflex_timer <= reflex_timer - 16'd1;
+        if (reflex_due) reflex_pending <= 1'b0;
+      end else if (reflex_accept && (reflex_delay != 0)) begin
         reflex_pending     <= 1'b1;
         reflex_timer       <= reflex_delay;
         reflex_latched_pay <= wc_rx_pay[0];
       end
-    end else if (reflex_pending) begin
-      if (reflex_timer <= 16'd1) begin
-        reflex_pending <= 1'b0;
-        reflex_timer   <= 16'd0;
-      end else begin
-        reflex_timer <= reflex_timer - 16'd1;
-      end
     end
   end
+
+  iscpe_affine u_affine (
+      .clk(clk), .rst_n(rst_n), .soft_rst(soft_rst_all),
+      .cfg(aff_cfg), .id(csr_id), .value(csr_cfg16),
+      .req(wc_ev_done[0]), .ans(wc_ev_done[2]),
+      .req_ok(wc_ev_match[0] && wc_byte_match[0]),
+      .ans_ok(wc_ev_match[2] && wc_byte_match[2]),
+      .x(wc_rx_pay[0][7:0]), .y(wc_rx_pay[2][7:0]),
+      .direct_busy(reflex_pending || reflex_active),
+      .tx_ready(wc_affine_tx[1] && !wc1_cmd), .tx_done(wc_ev_done[1]),
+      .enabled(aff_enabled), .reserve(aff_reserve), .tx(aff_tx),
+      .fire(aff_fire), .payload(aff_payload), .status(aff_status),
+      .result(aff_result), .error(aff_error)
+  );
 
   genvar g;
   generate
@@ -237,9 +273,11 @@ module tt_um_lurayd_camaleon (
       localparam W_HAS_FUZZ   = (g < 2) ? 1  : 0;
       localparam W_HAS_SHADOW = (g < 2) ? 1  : 0;
 
-      wire        wc_g_start = (g == 1) ? (wc_start_mask[1] || reflex_fire) : wc_start_mask[g];
-      wire        wc_g_load  = (g == 1) ? (wc_load_mask[1]  || (reflex_fire && reflex_fwd_pay)) : wc_load_mask[g];
-      wire [31:0] wc_g_ldata = ((g == 1) && reflex_fire && reflex_fwd_pay) ? reflex_pay_mux : wc_load_data;
+      wire wc_g_start = wc_start_mask[g] || ((g == 1) && (reflex_fire || aff_fire));
+      wire wc_g_load = wc_load_mask[g] || ((g == 1) && (aff_fire || (reflex_fire && reflex_fwd_pay)));
+      wire [31:0] wc_g_ldata = ((g == 1) && aff_fire) ? {24'd0, aff_payload} :
+                               ((g == 1) && reflex_fire && reflex_fwd_pay) ? reflex_pay_mux : wc_load_data;
+      wire aff_consume = aff_enabled && ((g == 0) || (g == 2)) && wc_ev_done[g];
 
       iscpe_wire_cell #(
           .MAX_BITS  (W_MAX_BITS),
@@ -269,6 +307,12 @@ module tt_um_lurayd_camaleon (
           .load_tx          (wc_g_load),
           .load_tx_data     (wc_g_ldata),
           .shadow_full      (wc_shadow_full[g]),
+          .tx_ready         (wc_tx_ready[g]),
+          .byte_match       (wc_byte_match[g]),
+          .affine_tx        (wc_affine_tx[g]),
+          .rx_consume       (aff_consume || (wc_rx_read[g] && !wc_read_raw) || ((g == 0) && reflex_accept && reflex_fwd_pay)),
+          .rx_read_raw      (wc_rx_read[g] && wc_read_raw),
+          .rx_lost          (wc_rx_lost[g]),
           .owns_data        (wc_owns_data[g]),
           .out_data_pin     (wc_data_pin[g]),
           .out_data         (wc_out_data[g]),
@@ -290,7 +334,7 @@ module tt_um_lurayd_camaleon (
   endgenerate
 
   wire [11:0] ev_bits = {
-      2'b00,
+      aff_error, aff_result,
       !fifo0_empty,
       ev_learn_done,
       wc_ev_edge[1],
@@ -328,6 +372,9 @@ module tt_um_lurayd_camaleon (
       .csr_imm16       (csr_imm16),
       .csr_wdata32     (csr_wdata32),
       .wc_shadow_full  (wc_shadow_full),
+      .wc1_reserved     (wc1_reserved),
+      .wc_rx_read       (wc_rx_read),
+      .wc_read_raw      (wc_read_raw),
       .wc_start_mask   (wc_start_mask),
       .wc_stop_mask    (wc_stop_mask),
       .wc_load_mask    (wc_load_mask),
@@ -344,6 +391,7 @@ module tt_um_lurayd_camaleon (
       .apply_tx_pin    (apply_tx_pin),
       .apply_mode      (apply_mode),
       .learn_resp_delay(learn_resp_delay),
+      .observe_data    ({aff_error, aff_status[31:28], learn_idle_lvl, learn_t_min}),
       .crc_feed_start  (crc_feed_start),
       .crc_feed_data   (crc_feed_data),
       .crc_feed_nbits  (crc_feed_nbits),
@@ -377,6 +425,8 @@ module tt_um_lurayd_camaleon (
       .fsm_halted       (fsm_halted),
       .fsm_pc           (fsm_pc),
       .learn_done       (learn_done_lvl),
+      .aff_status       (aff_status),
+      .status_flags     ({wc1_reserved, rx_overrun, reflex_rejected}),
       .fifo0_full       (fifo0_full),
       .fifo1_empty      (fifo1_empty),
       .fifo2_empty      (fifo2_empty),
@@ -419,6 +469,12 @@ module tt_um_lurayd_camaleon (
         end
       end
     end
+    // Unit 7 owns P0 exclusively, including while learning or abstaining.
+    // Mask idle drive, firmware pin overrides and all other cell outputs.
+    if (aff_enabled || (aff_control && csr_cfg16[1:0] != 0 && !reflex_active && !reflex_pending)) begin
+      next_out[0] = wc_out_data[1];
+      next_oe[0] = aff_tx && !wc_ev_done[1] && wc_oe_data[1] && !soft_rst_all;
+    end
     next_oe[12:8]  = 5'b00000;
     next_oe[18:13] = 6'b111111;
   end
@@ -438,7 +494,7 @@ module tt_um_lurayd_camaleon (
   end
 
   wire host_irq = irq_en && (fsm_halted || !fifo1_empty || !fifo2_empty || learn_done_lvl);
-  wire _unused  = &{ena, fifo3_full, wc_ev_err, wc_ev_match[3:2], wc_ev_edge[3:2], pad_oe[18:8], pad_out[12:8], csr_id[5], 1'b0};
+  wire _unused  = &{ena, wc_byte_match[3], wc_byte_match[1], wc_affine_tx[3:2], wc_affine_tx[0], wc_tx_ready[3:2], wc_tx_ready[0], fifo3_full, wc_ev_err, wc_ev_match[3:2], wc_ev_edge[3:2], pad_oe[18:8], pad_out[12:8], csr_id[5], 1'b0};
 
   assign uio_out = pad_out[7:0];
   assign uio_oe  = pad_oe[7:0];

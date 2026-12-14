@@ -15,6 +15,7 @@ from typing import Any, List
 from .isa import (
     BIN_ALU,
     BIN_APPLY_LEARN,
+    BIN_OBSERVE,
     BIN_CALL,
     BIN_CFG_REG,
     BIN_CRC_FEED,
@@ -43,6 +44,7 @@ from .isa import (
     UNIT_CRC,
     UNIT_LEARN,
     UNIT_REFLEX,
+    UNIT_AFFINE,
     WC_CSR_NAMES,
     OP_ALU,
     OP_APPLY_LEARN,
@@ -173,12 +175,15 @@ class MicroFSM:
         elif unit == UNIT_LEARN:
             attr = LEARN_CSR_NAMES[csr_id]
             setattr(chip.learn, attr, val32)
+        elif unit == UNIT_AFFINE:
+            chip.affine.write(csr_id, val32, chip.reflex_pending or chip.reflex_tx)
         elif unit == UNIT_REFLEX:
             attr = REFLEX_CSR_NAMES[csr_id]
             if attr == "ctrl":
                 chip.reflex_en = bool(val32 & 1)
                 chip.reflex_on_match = bool((val32 >> 1) & 1)
                 chip.reflex_fwd_payload = bool((val32 >> 2) & 1)
+                chip.reflex_rejected |= chip.reflex_pending
                 chip.reflex_pending = False
                 chip.reflex_timer = 0
             elif attr == "delay":
@@ -246,6 +251,14 @@ class MicroFSM:
         op = (w >> 27) & 0x1F
         next_pc = (self.pc + 1) & 0x1FF
         branched = False
+
+        if chip.wc1_reserved:
+            if op == BIN_CFG_REG and ((w >> 24) & 7) == 1:
+                return
+            if op in (BIN_START_WC, BIN_STOP_WC) and (w & 2):
+                return
+            if op in (BIN_WC_LOAD, BIN_APPLY_LEARN) and ((w >> 25) & 3) == 1:
+                return
 
         if op == BIN_NOP:
             pass
@@ -373,6 +386,8 @@ class MicroFSM:
             else:
                 self.regs[rd] = val & 0xFFFFFFFF
                 self.flag_z = (val == 0)
+            if fld == 0 or (fld == 1 and not wc.active):
+                wc.rx_unread = False
         elif op == BIN_SET_TO:
             self.timeout_reg = w & 0xFFFFF
         elif op == BIN_WAIT_EV:
@@ -392,10 +407,15 @@ class MicroFSM:
             chip.learn.pin_secondary = p2
             chip.learn.target_frames = nf
             chip.learn.start(pins_in_sync)
+        elif op == BIN_OBSERVE:
+            self.regs[3] = ((int(chip.affine.reason != 0) << 21)
+                            | ((chip.affine.status >> 28) << 17)
+                            | (chip.learn.idle_lvl << 16) | chip.learn.t_min)
         elif op == BIN_APPLY_LEARN:
             wc_id = (w >> 25) & 3
             tx_pin = (w >> 20) & 0x1F
             mode = (w >> 17) & 7
+            chip.rx_overrun |= chip.wcs[wc_id].rx_unread or chip.wcs[wc_id].rx_lost
             chip.learn.apply_to_wire_cell(chip.wcs[wc_id], tx_pin=tx_pin, mode=mode)
             self.regs[3] = chip.learn.resp_delay & 0xFFFFFFFF
         elif op == BIN_FIFO_PULL:

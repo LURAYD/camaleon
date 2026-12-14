@@ -36,15 +36,18 @@ module iscpe_micro_fsm (
     output reg  [ 5:0] csr_id,
     output reg         csr_hi,
     output reg         csr_full32,
-    output reg  [15:0] csr_imm16,
-    output reg  [31:0] csr_wdata32,
+    output wire [15:0] csr_imm16,
+    output wire [31:0] csr_wdata32,
 
     // WireCell controls, shadow backpressure & readbacks
     input  wire [ 3:0] wc_shadow_full,
+    input  wire        wc1_reserved,
+    output wire [ 3:0] wc_rx_read,
+    output wire        wc_read_raw,
     output reg  [ 3:0] wc_start_mask,
     output reg  [ 3:0] wc_stop_mask,
     output reg  [ 3:0] wc_load_mask,
-    output reg  [31:0] wc_load_data,
+    output wire [31:0] wc_load_data,
     input  wire [31:0] wc0_payload, wc0_raw,
     input  wire        wc0_match,
     input  wire [ 5:0] wc0_err,
@@ -67,10 +70,11 @@ module iscpe_micro_fsm (
     output reg  [ 4:0] apply_tx_pin,
     output reg  [ 2:0] apply_mode,
     input  wire [15:0] learn_resp_delay,
+    input  wire [21:0] observe_data,
 
     // CRC controls
     output reg         crc_feed_start,
-    output reg  [31:0] crc_feed_data,
+    output wire [31:0] crc_feed_data,
     output reg  [ 5:0] crc_feed_nbits,
     input  wire        crc_busy,
     input  wire [31:0] crc_out,
@@ -86,11 +90,11 @@ module iscpe_micro_fsm (
 
     input  wire        fifo1_full,
     output reg         fifo1_push,
-    output reg  [31:0] fifo1_din,
+    output wire [31:0] fifo1_din,
 
     input  wire        fifo2_full,
     output reg         fifo2_push,
-    output reg  [31:0] fifo2_din
+    output wire [31:0] fifo2_din
 );
 
   localparam [4:0] OP_NOP         = 5'h00;
@@ -117,6 +121,7 @@ module iscpe_micro_fsm (
   localparam [4:0] OP_DJNZ        = 5'h15;
   localparam [4:0] OP_CALL        = 5'h16;
   localparam [4:0] OP_RET         = 5'h17;
+  localparam [4:0] OP_OBSERVE     = 5'h18;
 
   reg [31:0] regs [0:3];
   reg [ 8:0] link;
@@ -129,6 +134,16 @@ module iscpe_micro_fsm (
   reg [19:0] wait_timeout;
   reg [ 8:0] wait_timeout_pc;
   reg [19:0] timeout_reg;
+
+  // One instruction issues per edge. Only the destination whose registered
+  // enable is asserted consumes write_data. The other ports are don't-care.
+  reg [31:0] write_data;
+  assign csr_imm16 = write_data[15:0];
+  assign csr_wdata32 = write_data;
+  assign wc_load_data = write_data;
+  assign crc_feed_data = write_data;
+  assign fifo1_din = write_data;
+  assign fifo2_din = write_data;
 
   // Instruction decode
   wire [31:0] w      = sram_rdata;
@@ -147,7 +162,17 @@ module iscpe_micro_fsm (
   wire stall_fifo_pull = (op == OP_FIFO_PULL) && (w[24] ? (fifo3_empty || fifo3_pop) : (fifo0_empty || fifo0_pop));
   wire stall_wc_read   = (op == OP_WC_READ)   && ((w[24:23] == 2'd1 && fifo1_full) || (w[24:23] == 2'd2 && fifo2_full));
   wire stall_fifo_push = (op == OP_FIFO_PUSH) && (w[23] ? fifo2_full : fifo1_full);
-  wire instr_stall     = executing && (stall_wc_load || stall_fifo_pull || stall_wc_read || stall_fifo_push);
+  // Stall the entire instruction, including any FIFO pop or multi-WC mask.
+  wire writes_wc1 = ((op == OP_CFG_REG) && (w[26:24] == 3'd1)) ||
+                    (((op == OP_START_WC) || (op == OP_STOP_WC)) && w[1]) ||
+                    (((op == OP_WC_LOAD) || (op == OP_APPLY_LEARN)) && (r_d == 2'd1));
+  wire instr_stall = executing && (stall_wc_load || stall_fifo_pull || stall_wc_read ||
+                                   stall_fifo_push || (wc1_reserved && writes_wc1));
+
+  // Acknowledge payload/raw only when the instruction actually consumes it.
+  assign wc_read_raw = w[19];
+  assign wc_rx_read = (executing && !host_start_pulse && !instr_stall &&
+                       (op == OP_WC_READ) && !w[20]) ? (4'b0001 << r_d) : 4'd0;
 
   // Branch decision
   reg jmp_take;
@@ -231,16 +256,14 @@ module iscpe_micro_fsm (
       pin_oe_ovr       <= 19'd0;
 
       csr_wr           <= 1'b0;
+      write_data       <= 32'd0;
       csr_unit         <= 3'd0;
       csr_id           <= 6'd0;
       csr_hi           <= 1'b0;
       csr_full32       <= 1'b0;
-      csr_imm16        <= 16'd0;
-      csr_wdata32      <= 32'd0;
       wc_start_mask    <= 4'd0;
       wc_stop_mask     <= 4'd0;
       wc_load_mask     <= 4'd0;
-      wc_load_data     <= 32'd0;
       start_learn      <= 1'b0;
       learn_pin1       <= 5'd0;
       learn_pin2       <= 5'd31;
@@ -249,14 +272,11 @@ module iscpe_micro_fsm (
       apply_tx_pin     <= 5'd0;
       apply_mode       <= 3'd0;
       crc_feed_start   <= 1'b0;
-      crc_feed_data    <= 32'd0;
       crc_feed_nbits   <= 6'd0;
       fifo0_pop        <= 1'b0;
       fifo3_pop        <= 1'b0;
       fifo1_push       <= 1'b0;
-      fifo1_din        <= 32'd0;
       fifo2_push       <= 1'b0;
-      fifo2_din        <= 32'd0;
     end else begin
       // Clear 1-cycle strobes
       csr_wr           <= 1'b0;
@@ -361,23 +381,22 @@ module iscpe_micro_fsm (
               csr_id      <= w[21:16];
               csr_hi      <= (w[23:22] == 2'd1);
               csr_full32  <= (w[23:22] == 2'd2);
-              csr_imm16   <= w[15:0];
-              csr_wdata32 <= regs[w[1:0]];
+              write_data  <= (w[23:22] == 2'd2) ? regs[w[1:0]] : {16'd0, w[15:0]};
             end
             OP_START_WC: wc_start_mask <= w[3:0];
             OP_STOP_WC:  wc_stop_mask  <= w[3:0];
             OP_WC_LOAD: begin
               wc_load_mask <= (4'b0001 << w[26:25]);
-              wc_load_data <= w[24] ? fifo0_dout : regs[r_s_ld];
+              write_data   <= w[24] ? fifo0_dout : regs[r_s_ld];
               if (w[24]) fifo0_pop <= 1'b1;
             end
             OP_WC_READ: begin
               if (w[24:23] == 2'd1) begin
                 fifo1_push <= 1'b1;
-                fifo1_din  <= wc_rd_val;
+                write_data <= wc_rd_val;
               end else if (w[24:23] == 2'd2) begin
                 fifo2_push <= 1'b1;
-                fifo2_din  <= wc_rd_val;
+                write_data <= wc_rd_val;
               end else begin
                 regs[w[22:21]] <= wc_rd_val;
                 flag_z         <= (wc_rd_val == 32'd0);
@@ -404,6 +423,8 @@ module iscpe_micro_fsm (
               apply_mode       <= w[19:17];
               regs[3]          <= {16'd0, learn_resp_delay};
             end
+            // Read live registered LEARN and AFFINE outputs, without arming a WC.
+            OP_OBSERVE: regs[3] <= {10'd0, observe_data};
             OP_FIFO_PULL: begin
               regs[r_d] <= w[24] ? fifo3_dout : fifo0_dout;
               flag_z    <= ((w[24] ? fifo3_dout : fifo0_dout) == 32'd0);
@@ -411,17 +432,13 @@ module iscpe_micro_fsm (
               else       fifo0_pop <= 1'b1;
             end
             OP_FIFO_PUSH: begin
-              if (w[23]) begin
-                fifo2_push <= 1'b1;
-                fifo2_din  <= w[26] ? {16'd0, w[15:0]} : regs[r_s_fp];
-              end else begin
-                fifo1_push <= 1'b1;
-                fifo1_din  <= w[26] ? {16'd0, w[15:0]} : regs[r_s_fp];
-              end
+              fifo1_push <= !w[23];
+              fifo2_push <= w[23];
+              write_data <= w[26] ? {16'd0, w[15:0]} : regs[r_s_fp];
             end
             OP_CRC_FEED: begin
               crc_feed_start <= 1'b1;
-              crc_feed_data  <= regs[r_d];
+              write_data     <= regs[r_d];
               crc_feed_nbits <= w[23:18];
             end
             OP_CRC_READ: regs[r_d] <= crc_out;

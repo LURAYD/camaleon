@@ -5,6 +5,7 @@ Loads compiled 32-bit firmware into the IHP 512x32 SRAM via the Host SPI Slave
 """
 
 import os
+import random
 import sys
 import zlib
 from typing import List
@@ -16,15 +17,21 @@ from cocotb.triggers import RisingEdge
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from model.chip import EV_LEARN_DONE, EV_WC0_DONE, EV_WC1_DONE
+from model.affine import reply_program
+from model.auto_reply import auto_reply_program
 from model.host_spi import (
+    CMD_AFFINE_READ,
     CMD_CTRL_WRITE,
+    CMD_STATUS_READ,
     CMD_FIFO0_PUSH,
+    CMD_FIFO3_PUSH,
     CMD_FIFO1_POP,
     CMD_FIFO2_POP,
     CMD_SRAM_READ,
     CMD_SRAM_WRITE,
 )
 from model.isa import (
+    AFF_TRAIN, AFF_CHECK, AFF_RESPOND,
     OP_ALU,
     OP_APPLY_LEARN,
     OP_CFG_WC,
@@ -46,6 +53,7 @@ from model.isa import (
     assemble_to_words,
 )
 from model.wire_cell import (
+    CLK_EXT_RISING,
     CLK_INTERNAL_STRETCH,
     LUT_MANCHESTER_8023,
     LUT_NRZ,
@@ -909,3 +917,518 @@ async def test_9_zero_jitter_reflex_and_spi_burst_rtl(dut):
     assert (w0, w1) == (0xDEADBEEF, 0xCAFEBABE), f"RTL SPI burst {(hex(w0), hex(w1))} mismatch"
 
 
+@cocotb.test()
+async def test_10_fifo_reservations(dut):
+    """Issue writes 8 and 9 on consecutive clocks, in both opcode orders."""
+    cocotb.start_soon(Clock(dut.clk, 20, units="ns").start())
+    h = DutHarness(dut, pull_levels=0x7FFFF)
+    await h.reset(pull_levels=0x7FFFF)
+    # The reset WC payload supplies a distinct zero marker.
+    prog = [(OP_FIFO_PUSH, n, 1) for n in range(1, 8)]
+    prog += [(OP_WC_READ, 0, "FIFO1", "payload"), (OP_FIFO_PUSH, 9, 1)]
+    prog += [(OP_FIFO_PUSH, n, 2) for n in range(11, 19)]
+    prog += [(OP_WC_READ, 0, "FIFO2", "payload"), (OP_HALT,)]
+    await h.load_program(prog)
+    await h.start_fsm()
+    await h.step(60)
+    assert not h.halted(), "ninth write passed a full FIFO"
+    first1 = await h.pop_fifo1()
+    await h.step(40)
+    assert not h.halted(), "ninth FIFO2 write did not stall"
+    first2 = await h.pop_fifo2()
+    await h.step(40)
+    assert h.halted(), "producer did not resume after pop"
+    assert [first1] + [await h.pop_fifo1() for _ in range(8)] == list(range(1, 8)) + [0, 9]
+    assert [first2] + [await h.pop_fifo2() for _ in range(8)] == list(range(11, 19)) + [0]
+
+
+@cocotb.test()
+async def test_11_duplex_shadow(dut):
+    """A last-clock sample must survive automatic reload of the next frame."""
+    cocotb.start_soon(Clock(dut.clk, 20, units="ns").start())
+    h = DutHarness(dut, pull_levels=0x7FFFF)
+    await h.reset(pull_levels=0x7FFFF)
+    prog = [
+        (OP_CFG_WC, 0, "mode", WC_DUPLEX),
+        (OP_CFG_WC, 0, "data_pin", 1),
+        (OP_CFG_WC, 0, "rx_pin", 0),
+        (OP_CFG_WC, 0, "period", 8),
+        (OP_CFG_WC, 0, "sample_offset", 7),
+        (OP_CFG_WC, 0, "frame_len", 1),
+        (OP_WC_LOAD, 0, "R0"),
+        (OP_START_WC, 1),
+        (OP_WC_LOAD, 0, "R0"),
+        (OP_WAIT_EV, EV_WC0_DONE, 100, "@fail"),
+        (OP_WC_READ, 0, "FIFO1", "payload"),
+        (OP_WAIT_EV, EV_WC0_DONE, 100, "@fail"),
+        (OP_WC_READ, 0, "FIFO1", "payload"),
+        (OP_HALT,),
+        "fail:", (OP_FIFO_PUSH, 0xFF, 1), (OP_HALT,),
+    ]
+    await h.load_program(prog)
+    await h.start_fsm()
+    await h.step(250)
+    assert h.halted()
+    assert [await h.pop_fifo1(), await h.pop_fifo1()] == [1, 1]
+    assert (await h.spi_xfer([CMD_STATUS_READ, 0, 0]))[1] & 2 == 0
+
+
+def _reflex_program(delay):
+    return [
+        (OP_CFG_WC, 0, "mode", WC_DUPLEX),
+        (OP_CFG_WC, 0, "data_pin", 1),
+        (OP_CFG_WC, 0, "rx_pin", 8),
+        (OP_CFG_WC, 0, "period", 8),
+        (OP_CFG_WC, 0, "sample_offset", 7),
+        (OP_CFG_WC, 0, "frame_len", 1),
+        (OP_CFG_WC, 1, "mode", WC_TX),
+        (OP_CFG_WC, 1, "data_pin", 0),
+        (OP_CFG_WC, 1, "period", 32),
+        (OP_CFG_WC, 1, "frame_len", 1),
+        (OP_CFG_WC, "REFLEX", "delay", delay),
+        (OP_CFG_WC, "REFLEX", "ctrl", 5),
+    ]
+
+
+async def _reflex_trace(dut, prog, fifo=False):
+    h = DutHarness(dut)
+    await h.reset()
+    await h.load_program(prog + [(OP_HALT,)])
+    if fifo:
+        await h.push_fifo0(0xB0)
+        await h.push_fifo0(0xAD)
+    await h.start_fsm()
+    done, drive, pops = [], [], []
+    for t in range(140):
+        await h.step()
+        if int(dut.user_project.wc_ev_done.value) & 1:
+            done.append(t)
+            # The second request has a different payload after the input synchronizer.
+            h.ext_oe = 1 << 8
+            h.ext_out = 0
+        if int(dut.uio_oe.value) & 1:
+            drive.append((t, int(dut.uio_out.value) & 1))
+        if int(dut.user_project.fifo0_pop_fsm.value):
+            pops.append(t)
+    assert h.halted(), "WC1 was never released"
+    status = (await h.spi_xfer([CMD_STATUS_READ, 0, 0]))[1]
+    return h, done, drive, pops, status
+
+
+@cocotb.test()
+async def test_12_reflex_deadline(dut):
+    """Second completion before, on or after the deadline must not preempt WC1."""
+    cocotb.start_soon(Clock(dut.clk, 20, units="ns").start())
+    for delay in (8, 13, 0):
+        prog = _reflex_program(delay) + [(OP_START_WC, 1), (OP_WC_LOAD, 0, "R0")]
+        h, done, drive, _, status = await _reflex_trace(dut, prog)
+        assert len(done) == 2 and done[1] - done[0] == 8
+        # WC0 event -> WC1 command -> registered pads.
+        start = done[0] + delay + 2
+        assert drive == [(t, 1) for t in range(start, start + 32)], (delay, done, drive)
+        assert status & 7 == 1, hex(status)
+        await h.spi_xfer([CMD_CTRL_WRITE, 2])
+        assert (await h.spi_xfer([CMD_STATUS_READ, 0, 0]))[1] & 7 == 0
+
+
+@cocotb.test()
+async def test_13_reflex_busy(dut):
+    """An already active WC1 must complete its original zero without restarting."""
+    cocotb.start_soon(Clock(dut.clk, 20, units="ns").start())
+    _, done, drive, _, status = await _reflex_trace(dut, _reflex_program(0) + [(OP_START_WC, 3)])
+    assert len(done) == 1
+    assert len(drive) == 32 and all(v == 0 for _, v in drive), drive
+    assert status & 1
+
+
+@cocotb.test()
+async def test_14_reflex_fifo_lock(dut):
+    """A delayed response owns WC1 until its last bit. FIFO0 is popped once on retry."""
+    cocotb.start_soon(Clock(dut.clk, 20, units="ns").start())
+    prog = _reflex_program(12) + [
+        (OP_START_WC, 1),
+        (OP_WAIT_EV, EV_WC0_DONE, 100, "@fail"),
+        (OP_CFG_WC, "REFLEX", "delay", 1),
+        (OP_WC_LOAD, 1, "FIFO0"),
+        (OP_START_WC, 2),
+        (OP_FIFO_PULL, "R2", 0),
+        (OP_FIFO_PUSH, "R2", 1),
+        (OP_HALT,),
+        "fail:", (OP_FIFO_PUSH, 0xFF, 1),
+    ]
+    h, done, drive, pops, status = await _reflex_trace(dut, prog, fifo=True)
+    assert len(done) == 1
+    first = done[0] + 14
+    assert drive[:32] == [(t, 1) for t in range(first, first + 32)], drive
+    assert len(pops) == 2 and pops[0] >= first + 32, pops
+    assert len(drive) == 64 and all(v == 0 for _, v in drive[32:])
+    assert await h.pop_fifo1() == 0xAD
+    assert status & 7 == 0, hex(status)
+
+
+@cocotb.test()
+async def test_15_duplex_overrun(dut):
+    """Overwriting an unread RX result is visible even with the FSM halted."""
+    cocotb.start_soon(Clock(dut.clk, 20, units="ns").start())
+    prog = _reflex_program(0)[:-2] + [(OP_START_WC, 1), (OP_WC_LOAD, 0, "R0")]
+    h, done, drive, _, status = await _reflex_trace(dut, prog)
+    assert len(done) == 2 and not drive
+    assert status & 7 == 2, hex(status)
+    assert (await h.spi_xfer([CMD_STATUS_READ, 0, 0]))[1] & 2
+    await h.spi_xfer([CMD_CTRL_WRITE, 2])
+    assert (await h.spi_xfer([CMD_STATUS_READ, 0, 0]))[1] & 7 == 0
+
+
+@cocotb.test()
+async def test_16_reflex_command_priority(dut):
+    """Move a WC1 command one instruction across the acceptance edge."""
+    cocotb.start_soon(Clock(dut.clk, 20, units="ns").start())
+    for offset in (8, 9):
+        prog = _reflex_program(0) + [(OP_START_WC, 1), (OP_SLEEP, offset), (OP_START_WC, 2)]
+        _, done, drive, _, status = await _reflex_trace(dut, prog)
+        assert len(done) == 1
+        start = done[0] + 2
+        if offset == 8:
+            # Registered command already arriving: only the firmware word.
+            assert drive == [(t, 0) for t in range(start, start + 32)], drive
+            assert status & 7 == 1
+        else:
+            # Decode collides with acceptance: retry firmware after reply.
+            assert drive[:32] == [(t, 1) for t in range(start, start + 32)], drive
+            assert len(drive) == 64 and all(v == 1 for _, v in drive[32:])
+            assert status & 7 == 0
+
+    # CTRL cancels even at expiry. Updating DELAY must never duplicate a fire.
+    for field in ("ctrl", "delay"):
+        prog = _reflex_program(8) + [
+            (OP_START_WC, 1), (OP_SLEEP, 16), (OP_CFG_WC, "REFLEX", field, 0)
+        ]
+        _, done, drive, _, status = await _reflex_trace(dut, prog)
+        assert len(done) == 1
+        if field == "ctrl":
+            assert not drive and status & 7 == 1
+        else:
+            start = done[0] + 10
+            assert drive == [(t, 1) for t in range(start, start + 32)], drive
+            assert status & 7 == 0
+
+
+@cocotb.test()
+async def test_17_reflex_reset(dut):
+    """Host reset releases both a pending reply and a TX with no clock edges."""
+    cocotb.start_soon(Clock(dut.clk, 20, units="ns").start())
+    for delay in (0xFFFF, 0):
+        h = DutHarness(dut)
+        await h.reset()
+        prog = _reflex_program(delay)
+        if not delay:
+            prog += [(OP_CFG_WC, 1, "clk_pin", 9), (OP_CFG_WC, 1, "clk_src", CLK_EXT_RISING)]
+        await h.load_program(prog + [(OP_START_WC, 1), (OP_HALT,)])
+        await h.start_fsm()
+        await h.step(80)
+        assert (await h.spi_xfer([CMD_STATUS_READ, 0, 0]))[1] & 7 == 4
+        assert (int(dut.uio_oe.value) & 1) == int(not delay)
+        await h.spi_xfer([CMD_CTRL_WRITE, 2])
+        assert (await h.spi_xfer([CMD_STATUS_READ, 0, 0]))[1] & 7 == 0
+        assert int(dut.uio_oe.value) & 1 == 0
+
+
+async def _start_affine(dut, stages, crc_load=False):
+    h = DutHarness(dut)
+    await h.reset()
+    await h.load_program(reply_program(stages, crc_load=crc_load))
+    await h.start_fsm()
+    await h.step(65)
+    assert not h.halted()
+    return h
+
+
+async def _aff_status(h):
+    return (await h.spi_xfer([CMD_AFFINE_READ, 0, 0, 0, 0]))[1:]
+
+
+def _crc8(x):
+    c = x ^ 0xA5
+    for _ in range(8):
+        c = ((c << 1) & 255) ^ (7 if c & 128 else 0)
+    return c ^ 0x3C
+
+
+def _line_samples(byte, encoding, stop=1):
+    """Independent pad oracle at eight clocks per symbol, idle high."""
+    if byte is None:
+        return [1] * 80
+    bits = [int(encoding == "manchester")] + [(byte >> i) & 1 for i in range(8)] + [stop]
+    samples = []
+    for bit in bits:
+        if encoding == "manchester":
+            samples.extend([1 - bit] * 4 + [bit] * 4)
+        elif encoding == "pwm":
+            samples.extend([0] * (2 + 4 * bit) + [1] * (6 - 4 * bit))
+        else:
+            assert encoding == "nrz"
+            samples.extend([bit] * 8)
+    return samples
+
+
+async def _aff_transfer(h, x, y=None, expected=None, delay=11, offset=96, stop=1,
+                        encoding="nrz", bad_symbol=False):
+    """Drive only dedicated inputs. Compare every registered P0 enable and bit."""
+    h.ext_oe = (1 << 8) | (1 << 9)
+    req = _line_samples(x, encoding, stop)
+    ans = _line_samples(y, encoding)
+    if bad_symbol:
+        req[32:40] = [1] * 8
+    events, drive = [], []
+    for t in range(232):
+        a = req[t] if t < 80 else 1
+        b = ans[t - offset] if offset <= t < offset + 80 else 1
+        h.ext_out = (a << 8) | (b << 9)
+        await h.step()
+        if int(h.dut.user_project.wc_ev_match.value) & 1:
+            events.append(t)
+        if int(h.dut.uio_oe.value) & 1:
+            drive.append((t, int(h.dut.uio_out.value) & 1))
+    if x is not None and stop and not bad_symbol:
+        assert len(events) == 1, (x, events)
+    if expected is None:
+        assert not drive, (x, y, drive[:3])
+        return
+    # RisingEdge samples the pre-NBA event. Its acceptance is at that
+    # edge and the updated pad register is visible on the following sample.
+    first = events[0] + delay + 1
+    samples = _line_samples(expected, encoding)
+    assert len(drive) == 80, (x, events, drive[:3], len(drive))
+    assert drive == [(first + k, samples[k]) for k in range(80)], (x, expected, events, drive[:3])
+    return first
+
+
+@cocotb.test()
+async def test_18_affine_unseen(dut):
+    """Nine examples in, all remaining inputs out. No host commands during the campaign."""
+    cocotb.start_soon(Clock(dut.clk, 20, units="ns").start())
+    basis = [0] + [1 << k for k in range(8)]
+    unseen = [x for x in range(256) if x not in basis]
+    random.Random(2701).shuffle(unseen)
+    # Same firmware and wire framing, two different hidden functions.
+    def second_map(x):
+        return 0x93 ^ x ^ ((x << 3) & 0xFF) ^ (x >> 5) ^ (0x5A if x & 0x80 else 0)
+
+    for transform in (_crc8, second_map):
+        h = await _start_affine(dut, [(AFF_TRAIN, 9, 96), (AFF_RESPOND, 247, 11)], crc_load=True)
+        for x in basis:
+            await _aff_transfer(h, x, transform(x))
+        times = set()
+        for x in unseen:
+            times.add(await _aff_transfer(h, x, expected=transform(x)))
+        assert len(times) == 1
+        assert h.halted()
+        assert await _aff_status(h) == [0x9C, 0x80, 9, 247]
+        dut._log.info("%s: 247 held-out replies, first P0 sample at %s", transform.__name__, times)
+
+
+@cocotb.test()
+async def test_19_affine_partial(dut):
+    """Three independent samples imply 03, leave 04 uncovered and keep the basis frozen."""
+    cocotb.start_soon(Clock(dut.clk, 20, units="ns").start())
+    h = await _start_affine(dut, [(AFF_TRAIN, 3, 120), (AFF_CHECK, 1, 120),
+                                  (AFF_RESPOND, 1, 27), (AFF_RESPOND, 1, 11)])
+    def f(x):
+        return (((x << 1) & 255) | (x >> 7)) ^ 0x65
+    for x in (0, 1, 2, 3):
+        await _aff_transfer(h, x, f(x))
+    await _aff_transfer(h, 3, expected=f(3), delay=27)
+    await _aff_transfer(h, 4)
+    assert h.halted()
+    assert await _aff_status(h) == [0x3C, 0x47, 3, 1]
+
+
+@cocotb.test()
+async def test_20_affine_fail_closed(dut):
+    """Contradiction and validation failure survive ACK and mode changes."""
+    cocotb.start_soon(Clock(dut.clk, 20, units="ns").start())
+    for mode in (AFF_TRAIN, AFF_CHECK):
+        h = await _start_affine(dut, [(AFF_TRAIN, 3, 128), (mode, 1, 128), (AFF_RESPOND, 1, 11)])
+        for x in (0, 1, 2):
+            await _aff_transfer(h, x, _crc8(x))
+        await _aff_transfer(h, 3, _crc8(3) ^ 1)
+        await _aff_transfer(h, 1)
+        assert h.halted()
+        assert await _aff_status(h) == [0x3E, 0x6B if mode == AFF_TRAIN else 0x5B, 3, 0]
+        await h.spi_xfer([CMD_CTRL_WRITE, 2])
+        assert await _aff_status(h) == [0, 0, 0, 0]
+
+
+@cocotb.test()
+async def test_21_affine_pairing(dut):
+    """No insertion on timeout, orphan, overlapping frames or bad framing."""
+    cocotb.start_soon(Clock(dut.clk, 20, units="ns").start())
+    h = await _start_affine(dut, [(AFF_TRAIN, 4, 95), (AFF_RESPOND, 1, 10)])
+    for x, y, offset, stop in ((1, None, 96, 1), (None, 9, 96, 1), (3, 9, 0, 1), (4, None, 0, 0)):
+        await _aff_transfer(h, x, y, offset=offset, stop=stop)
+    await _aff_transfer(h, 5)
+    assert h.halted()
+    assert await _aff_status(h) == [0x0C, 0x46, 0, 0]
+
+
+@cocotb.test()
+async def test_22_affine_recoding(dut):
+    """One NRZ training run, two new encodings, no SPI during the campaign."""
+    cocotb.start_soon(Clock(dut.clk, 20, units="ns").start())
+    basis = [0] + [1 << i for i in range(8)]
+    unseen = [x for x in range(256) if x not in basis]
+    random.Random(2702).shuffle(unseen)
+    stages = [(AFF_TRAIN, 9, 96)]
+    for fmt in ("manchester", "pwm"):
+        stages += [(AFF_CHECK, 1, 96, fmt), (AFF_RESPOND, len(unseen) + int(fmt == "manchester"), 11, fmt)]
+    h = await _start_affine(dut, stages, crc_load=True)
+    for x in basis:
+        await _aff_transfer(h, x, _crc8(x))
+    for fmt in ("manchester", "pwm"):
+        await _aff_transfer(h, 128, _crc8(128), encoding=fmt)
+        if fmt == "manchester":
+            await _aff_transfer(h, 0xA5, encoding=fmt, bad_symbol=True)
+        times = {await _aff_transfer(h, x, expected=_crc8(x), encoding=fmt) for x in unseen}
+        assert len(times) == 1
+        dut._log.info("recoding %s verified %d replies, first sample %s", fmt, len(unseen), times)
+    assert h.halted()
+    assert await _aff_status(h) == [0x9C, 0x80, 9, 255]
+
+
+@cocotb.test()
+async def test_23_shared_writeback(dut):
+    """Alternate SPI and FSM destinations, then exercise both narrow RX paths."""
+    cocotb.start_soon(Clock(dut.clk, 20, units="ns").start())
+    h = DutHarness(dut)
+    await h.reset()
+    prog = [
+        (OP_FIFO_PULL, "R0", 3), (OP_FIFO_PULL, "R1", 3),
+        (OP_CFG_WC, 0, "static_mask", "R0"), (OP_WC_LOAD, 0, "R1"),
+        (OP_FIFO_PUSH, "R0", 1), (OP_FIFO_PUSH, "R1", 2),
+        (OP_CFG_WC, 0, "static_val", 0xCAFEBABE),
+        (OP_FIFO_PUSH, 0x3456, 1), (OP_FIFO_PUSH, 0x0123, 2),
+    ]
+    for wc in (2, 3):
+        prog += [
+            (OP_CFG_WC, wc, "mode", WC_RX if wc == 2 else WC_RX_MATCH),
+            (OP_CFG_WC, wc, "rx_pin", 8), (OP_CFG_WC, wc, "frame_len", 32),
+            (OP_CFG_WC, wc, "period", 4), (OP_CFG_WC, wc, "sample_offset", 3),
+            (OP_CFG_WC, wc, "bit_order", wc == 3),
+        ]
+    prog += [(OP_START_WC, 12), (OP_SLEEP, 100),
+             (OP_WC_READ, 2, "FIFO1", "raw"), (OP_WC_READ, 3, "FIFO2", "raw"),
+             (OP_WC_READ, 2, "FIFO1", "payload"), (OP_WC_READ, 3, "FIFO2", "payload"),
+             (OP_HALT,)]
+    await h.load_program(prog)
+    await h.spi_xfer([CMD_FIFO3_PUSH, 0x89, 0xAB, 0xCD, 0xEF, 0x13, 0x57, 0x9B, 0xDF])
+    await h.start_fsm()
+    await h.step(200)
+    assert h.halted()
+    wc0 = dut.user_project.gen_wc[0].u_wc
+    assert int(wc0.static_mask.value) == 0x89ABCDEF
+    assert int(wc0.tx_data.value) == 0x13579BDF
+    assert int(wc0.static_val.value) == 0xCAFEBABE
+    assert [await h.pop_fifo1() for _ in range(4)] == [0x89ABCDEF, 0x3456, 0xFFFF, 0xFFFF]
+    assert [await h.pop_fifo2() for _ in range(4)] == [0x13579BDF, 0x0123, 0xFFFF, 0xFFFF]
+
+
+def _auto_line(x, fmt, period):
+    # Scale the independent eight-sample pad oracle by whole sub-symbols.
+    units = {"nrz": 1, "manchester": 2, "pwm": 4}[fmt]
+    assert period % units == 0
+    samples = _line_samples(x, fmt)
+    return [level for level in samples[::8 // units] for _ in range(period // units)]
+
+
+async def _auto_frame(h, request, clocks, answer=(), expected=None):
+    events, driven = [], []
+    h.ext_oe = 3 << 8
+    for t in range(clocks):
+        a = request[t] if t < len(request) else 1
+        b = answer[t] if t < len(answer) else 1
+        h.ext_out = (a << 8) | (b << 9)
+        await h.step()
+        if int(h.dut.user_project.wc_ev_match.value) & 1:
+            events.append(t)
+        if int(h.dut.uio_oe.value) & 1:
+            driven.append((t, int(h.dut.uio_out.value) & 1))
+    if expected is None:
+        assert not driven, driven[:4]
+    else:
+        assert len(events) == 1, events
+        # Sampled at RisingEdge before NBA. Eleven clocks to pad registration.
+        assert driven == [(events[0] + 12 + k, b) for k, b in enumerate(expected)], driven[:4]
+
+
+async def _auto_begin(h):
+    h.ext_oe = 0
+    await h.spi_xfer([CMD_CTRL_WRITE, 2])
+    await h.start_fsm()
+    await h.step(96)
+    assert not h.halted()
+
+
+async def _auto_pair(h, x, fmt, period, bad=False):
+    answer = [1] * (12 * period) + _auto_line(_crc8(x) ^ int(bad), fmt, period)
+    await _auto_frame(h, _auto_line(x, fmt, period), 24 * period + 64, answer)
+
+
+@cocotb.test()
+async def test_24_autonomous_reply(dut):
+    """One SPI program load. Detect the format and period from the pins on each boot."""
+    cocotb.start_soon(Clock(dut.clk, 20, units="ns").start())
+    h = DutHarness(dut)
+    await h.reset()
+    words = await h.load_program(auto_reply_program())
+    assert len(words) <= 512
+    for fmt, units, period in (("nrz", 1, 8), ("manchester", 2, 12),
+                               ("pwm", 4, 16), ("pwm", 4, 52)):
+        await _auto_begin(h)
+        for x in (0x55, 0x23, 0xA5, 0x1C):
+            await _auto_frame(h, _auto_line(x, fmt, period), 56 * period + 128)
+            assert not h.halted(), (fmt, period, x)
+        # One duplicate must not trigger early validation.
+        for x in (0, 1, 1, 2, 4, 8, 16, 32, 64, 128, 3, 0xE6):
+            await _auto_pair(h, x, fmt, period)
+            assert not h.halted(), (fmt, period, x)
+        for x in (0x81, 0xAA, 0xFF):
+            await _auto_frame(h, _auto_line(x, fmt, period), 24 * period + 64,
+                              expected=_auto_line(_crc8(x), fmt, period))
+        assert await h.pop_fifo1() == units
+        assert await h.pop_fifo1() == period
+        assert await _aff_status(h) == [0x9C, 0, 10, 3]
+        assert not int(dut.user_project.rx_overrun.value)
+        dut._log.info("autonomous %s period %d passed", fmt, period)
+
+
+@cocotb.test()
+async def test_25_autonomous_reject(dut):
+    """Reject inconsistent probes, a corrupted PWM stop, timeout and a wrong teacher."""
+    cocotb.start_soon(Clock(dut.clk, 20, units="ns").start())
+    h = DutHarness(dut)
+    await h.reset()
+    await h.load_program(auto_reply_program(timeout=2048))
+    for fault in ("timeout", "format", "stop", "teacher"):
+        await _auto_begin(h)
+        if fault == "timeout":
+            await _auto_frame(h, [], 2100)
+        else:
+            for x in (0x55, 0x23, 0xA5):
+                await _auto_frame(h, _auto_line(x, "pwm", 16), 512)
+            req = _auto_line(0x1C, "pwm", 16)
+            if fault == "format":
+                req = _auto_line(0x1C, "manchester", 8)
+            if fault == "stop":
+                req[152:156] = [1] * 4  # slot 38 is beyond a single 32-bit RX capture
+            await _auto_frame(h, req, 512)
+            if fault == "teacher":
+                for x in (0, 1, 2, 4, 8, 16, 32, 64, 128, 3):
+                    await _auto_pair(h, x, "pwm", 16)
+                await _auto_pair(h, 0xE6, "pwm", 16, bad=True)
+        assert h.halted(), fault
+        await _auto_frame(h, _auto_line(0xAA, "pwm", 16), 512)
+        assert await h.pop_fifo1() == 0
+        status = await _aff_status(h)
+        assert status[-1] == 0
+        if fault == "teacher":
+            assert status[1] & 0x10

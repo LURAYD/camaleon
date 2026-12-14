@@ -1,4 +1,4 @@
-# Camaleón (`tt_um_lurayd_camaleon`): A Self-Configuring, Zero-Jitter Universal Protocol Emulator ASIC on IHP 130 nm CMOS5L
+# Camaleón (`tt_um_lurayd_camaleon`): A Self-Configuring Protocol Emulator ASIC with Fixed-Cycle Replies on IHP 130 nm CMOS5L
 
 **Author:** Luis Gonzalez (`@LURAYD`)  
 **Target Shuttle:** Tiny Tapeout `ttihp27a` — IHP `ihp-sg13cmos5l` (130 nm CMOS, `8×4` tiles, 50 MHz)  
@@ -13,10 +13,10 @@
 
 1. **Four parallel Spatial Wire Cells (`WC0–WC3`)** driven by dual-split pulse-width timers (`T_SPLIT0`, `T_SPLIT1`), a 16-bit `LUT4` line coder, open-drain wait-for-release clock stretching, hardware **Manchester IEEE 802.3 RX with mid-bit CDR** and **USB Low-Speed NRZI RX**, and **zero-dead-cycle double-buffered packet streaming (`tx_shadow`)**.
 2. **A pure-hardware In-Situ Protocol Inference Engine (`LEARN`)** that observes an unknown serial wire without dividers or multipliers, infers bit period ($T_{\min}$), idle polarity, frame length, static header/framing masks, and secondary-pin response latency, and self-configures a Wire Cell in a single clock cycle (`OP_APPLY_LEARN`).
-3. **A 0.0 ns jitter Autonomous Hardware Reflex Transponder (`UNIT_REFLEX`, `WC0 → WC1`)** that triggers deterministic hardware-timed replies with payload forwarding completely decoupled from Micro-FSM SRAM, CRC, or FIFO stalls.
+3. **An autonomous hardware reflex transponder (`UNIT_REFLEX`, `WC0 → WC1`)** that triggers deterministic hardware-timed replies with payload forwarding completely decoupled from Micro-FSM SRAM, CRC, or FIFO stalls.
 4. **A 32-bit binary Micro-FSM orchestrator** executing from one hardened **IHP `RM_IHPSG13_1P_512x32_c2_bm_bist` 16-kbit SRAM** macro alongside a programmable 1-to-32-bit **MSB-aligned nibble-serial CRC engine** and four Host-SPI-accessible FIFOs.
 
-Across four independent verification layers—**10 cycle-accurate Python golden suites**, **9 `cocotb` RTL tests**, **3 unmodified third-party `cocotbext` protocol oracles (UART, SPI, I²C)**, and **18 automated hardware fault-injection mutants (`18/18 = 100.0%` killed)**—Camaleón demonstrates full-duplex standard protocols, unforeseen encodings (WS2812, Dallas 1-Wire, 10BASE-T Manchester, USB NRZI), blind protocol reverse-engineering, and deterministic `0.0 ns` turnaround jitter within ~1,456 flip-flops (~16% of the `8×4` standard-cell budget).
+The affine reply unit learns stateless byte transformations from observed frame pairs and abstains on uncovered requests. The verification suite includes 11 baseline Python scenarios, an affine model check, 25 full-chip RTL tests, two boundary benches, four tests using three third-party protocol libraries and 18 mutations of the Python model. For direct REFLEX requests, the measured WC0-event-to-WC1-output delay in the internal-clock tests was the programmed delay plus two cycles. The separate affine path delivered all 494 held-out replies across two transformations at the programmed 11-cycle deadline from acceptance. Generic synthesis with Yosys 0.71 produced 3,506 flip-flops and one black-box SRAM after flattening.
 
 ---
 
@@ -28,7 +28,7 @@ Camaleón is the third generation of a continuous hardware research lineage buil
 | :--- | :--- | :--- | :--- |
 | **Gen 0** | `T_LUIS` (Thesis) | X-FAB XT018 (180 nm) | Focal-plane optical speckle correlation via streaming register accumulation without frame buffers or hardware dividers. |
 | **Gen 1** | `ISCPE-10` (`tt_um_lurayd_iscpe`, `LURAYD/DETECTOR`) | Sky130 `ttsky26d` (`1×1` tile, Mux 203, taped out) | Proved `ACC_AND`/`ACC_OR` bitwise static-mask protocol inference and single-tile routing discipline (~241 FFs). |
-| **Gen 2** | **Camaleón v2** (`tt_um_lurayd_camaleon`) | IHP `sg13cmos5l` (`8×4` tiles + 16 kb SRAM) | Full universal protocol emulator: 4 Spatial Wire Cells, `LEARN` + `APPLY_LEARN`, `tx_shadow`, Manchester/NRZI RX + CDR, `UNIT_REFLEX` (0.0 ns jitter), MSB-aligned CRC-32, Host SPI + 4 FIFOs. |
+| **Gen 2** | **Camaleón v2** (`tt_um_lurayd_camaleon`) | IHP `sg13cmos5l` (`8×4` tiles + 16 kb SRAM) | Full universal protocol emulator: 4 Spatial Wire Cells, `LEARN` + `APPLY_LEARN`, `tx_shadow`, Manchester/NRZI RX + CDR, `UNIT_REFLEX` (fixed-cycle launch), MSB-aligned CRC-32, Host SPI + 4 FIFOs. |
 
 Most protocol emulators fall into one of two extremes:
 - **Hardwired multi-peripheral SoCs** excel at UART/SPI/I²C but cannot adapt to unforeseen physical encodings (WS2812 asymmetric PWM, 1-Wire open-drain slots, Manchester, NRZI, or proprietary framing).
@@ -51,18 +51,20 @@ flowchart LR
     FSM --> LEARN["iscpe_learn<br/>(4-Bin Hist + ACC_AND/OR)"]
     FSM --> WCs["4× Spatial Wire Cells<br/>(WC0/1: 32b+FUZZ+SHADOW<br/>WC2/3: 16b)"]
     LEARN -- "1-cycle APPLY_LEARN" --> WCs
-    WCs -- "WC0 ev_match / pay" --> REFLEX["UNIT_REFLEX<br/>(0.0 ns Jitter Trigger)"]
+    WCs -- "WC0 + WC2 pairs" --> AFF["Affine reply unit"]
+    AFF -- "covered byte at deadline" --> WCs
+    WCs -- "WC0 ev_match / pay" --> REFLEX["UNIT_REFLEX<br/>(fixed-cycle trigger)"]
     REFLEX -- "cmd_start + load_tx" --> WCs
     WCs <--> PADS["19 Protocol Pads<br/>(P0..7 Bidi, P8..12 In, P13..18 Out+Loopback)<br/>2-FF Sync + 1-FF Pad Reg"]
 ```
 
 ### 1. Spatial Wire Cells (`src/iscpe_wire_cell.v`)
 
-Each Wire Cell (`WC0/WC1`: 32-bit + `FUZZ` + `tx_shadow`; `WC2/WC3`: 16-bit) operates strictly on `posedge clk` at 50 MHz (`20 ns` tick resolution). For a logical bit $b_{\text{raw}} \in \{0,1\}$, bit timer $t \in [0, T_{\text{eff}})$, previous line state $b_{\text{prev}}$, and auxiliary state bit $q$, the instantaneous line output is:
+Each Wire Cell (`WC0/WC1`: 32-bit + `FUZZ` + `tx_shadow`; `WC2/WC3`: 16-bit) operates strictly on `posedge clk` at 50 MHz (`20 ns` tick resolution). For a logical bit $b_{\text{raw}} \in \{0,1\}$, bit timer $t \in [0, T_{\text{eff}})$, previous line state $b_{\text{prev}}$, and fixed address bit $q=0$, the instantaneous line output is:
 
 $$\phi(t) = \mathbb{1}\!\left[t \ge T_{\text{split}}(b_{\text{raw}})\right], \qquad y(t) = \text{LUT4}\!\left[\,8\,b_{\text{raw}} + 4\,b_{\text{prev}} + 2\,\phi(t) + q\,\right]$$
 
-where $T_{\text{split}}(0) = \text{t\_split0}$ and $T_{\text{split}}(1) = \text{t\_split1}$. A single 16-bit `LUT4` constant spans all target line codings with zero dedicated protocol datapaths:
+where $T_{\text{split}}(0) = \text{t\_split0}$ and $T_{\text{split}}(1) = \text{t\_split1}$. The CSR retains its 16-bit layout for compatibility. In this revision `state_ff` stays zero, so the eight even entries implement a three-input function. External-clock operation also fixes the phase at zero.
 
 | Encoding / Protocol | `LUT4` | `t_split0 / t_split1` | Notes |
 | :--- | :---: | :---: | :--- |
@@ -88,22 +90,42 @@ which stalls back-to-back `OP_WC_LOAD` instructions in `iscpe_micro_fsm.v` witho
 
 Observing any protocol pin `P0..P18` through a 3-FF hysteresis deglitcher:
 1. **Bit-Period Calibration (`ST_CAL`):** Measures inter-edge pulse widths $w \ge \text{glitch\_min}$ and clusters them into a 4-bin hardware histogram with $\pm 12.5\%$ tolerance computed purely by bit-shift ($\text{tol}_i = \max(1, w_i \gg 3)$). The minimum bin confirmed $\ge 2$ times locks $T_{\min}$.
-2. **Multiplier-Free EOP Detection:** End-of-packet silence threshold uses power-of-2 shifts (`eop_gap = t_min << eop_sh`, `eop_sh` $\in \{1,2,3,4\}$), eliminating all hardware multipliers.
+2. **Multiplier-Free EOP Detection:** End-of-packet silence threshold uses power-of-2 shifts (`eop_gap = t_min << eop_sh`, `eop_sh` $\in \{1,2,3,4\}$), eliminating all hardware multipliers. Calibration and capture share a saturating 20-bit counter. Pulses above 65,535 clocks are excluded from the 16-bit histogram. The 16-bit response delay saturates at 65,535 clocks.
 3. **Structural Mask Extraction (`ST_CAPTURE`):** Samples $N$ frames at bit centers using 3-sample majority voting and updates two 32-bit running accumulators:
    $$\text{ACC\_AND} \leftarrow \text{ACC\_AND} \land F_k, \qquad \text{ACC\_OR} \leftarrow \text{ACC\_OR} \lor F_k$$
    $$\text{STATIC\_MASK} = \neg(\text{ACC\_AND} \oplus \text{ACC\_OR}) \land (2^L - 1), \qquad \text{STATIC\_VAL} = \text{ACC\_AND} \land (2^L - 1)$$
    Bits that remain invariant across all $N$ frames (start bits, preambles, sync headers, stop bits) automatically receive mask `1`; payload bits receive mask `0`.
 4. **1-Cycle Self-Configuration (`OP_APPLY_LEARN`):** Transfers $(T_{\min}, L, \text{idle\_lvl}, \text{STATIC\_MASK}, \text{STATIC\_VAL})$ directly into any Wire Cell in `WC_TX_MIMIC` or `WC_RX_MATCH` mode and loads the measured secondary-pin response latency (`resp_delay`) into `R3`.
 
-### 3. 0.0 ns Jitter Autonomous Hardware Reflex Transponder (`UNIT_REFLEX`)
+### 3. Autonomous hardware reply arbitration (`UNIT_REFLEX`)
 
-In real-time transponders and low-latency protocol responders, routing an RX-completion event through a Micro-FSM introduces variable jitter depending on SRAM fetch stalls, active CRC computations, or FIFO polling. `UNIT_REFLEX` (`csr_unit = 6` in `src/project.v`) monitors `WC0`'s `ev_match` (or `ev_done`) directly in hardware, counts down an exact 16-bit `reflex_delay`, and drives `WC1`'s `cmd_start` (and optional `load_tx` forwarding `WC0.rx_payload`) on the exact target clock edge—achieving **0.0 ns turnaround jitter** regardless of Micro-FSM background load.
+Unit 6 accepts a WC0 completion or match when WC1 is idle, configured for transmission and free of an arriving firmware command. One request can be outstanding. The first accepted payload and its deadline survive subsequent triggers. An instruction still in decode that would modify WC1 waits until the reply finishes, including any FIFO pop or other cells in its start/stop mask. A new delay applies to future requests. Writing control cancels a pending request even at expiry. An active transmission continues until completion or reset.
+
+With dedicated pins, internally timed TX and output initially disabled, RTL test 12 observed the first registered output enable exactly `delay + 2` cycles after WC0 completion for delays 0, 8 and 13. The two stages are command acceptance and pad registration. Test 9 measured zero cycle variation over four echoes with CRC work. Neither observation measures analog jitter, asynchronous input uncertainty or external clock progress. The host can inspect rejections, unread RX overwrites and current reservation through [STATUS_READ](docs/ARCHITECTURE_SPEC.md).
 
 ### 4. MSB-Aligned $O(W)$ Nibble-Serial CRC (`src/iscpe_crc.v`)
 
 Supporting arbitrary 1-to-32-bit polynomials (`CRC-5`, `CRC-8`, `CRC-16-CCITT`, `IEEE 802.3 CRC-32`) naively requires variable-index bit taps and a 32×32 dynamic bit-reversal crossbar, which caused multi-hour Yosys ABC optimization in v1. In v2, `crc_reg` is stored **MSB-aligned to bit 31** ($\text{shift\_up} = 32 - W$, lower $32-W$ bits mathematically guaranteed zero):
 - The 4-bit nibble step always taps fixed bit `next_crc[31]` (`0` dynamic muxes).
 - `ref_out = 1` reduces to a **0-gate wire reversal** (`rev_crc[i] = crc_reg[31 - i]`), which automatically places the reflected $W$-bit CRC right-aligned in bits `[W-1:0]`.
+
+### 5. Learning an affine reply from observed traffic
+
+The [unit 7 datapath](src/iscpe_affine.v) models a stateless byte transformation $y = Ax \oplus b$ over GF(2). WC0 and WC2 extract request and response bytes using configured framing masks. Training pairs the two completion events within a programmable window. In check mode the basis is frozen and a mismatching or uncovered observation blocks subsequent replies until reset. Response mode permits partial coverage under an explicit affine assumption.
+
+The reducer appends a constant one to each input, then eliminates one pivot per cycle, starting at the constant coordinate. Row $i$ stores eight response bits and $8-i$ residual input bits. Omitting known zeros and the pivot saves 45 of the 153 row bits. The resulting 108 data bits and nine validity bits describe at most nine independent observations. A dependent pair with a nonzero output residual contradicts the learned relation. A query missing a pivot has no unique response under the model, so the controller leaves P0 undriven. For positive rank $r$, exactly $2^{r-1}$ byte inputs are covered.
+
+For example, observing `00 → 4E`, `01 → 49` and `02 → 40` determines `03 → 47` by XOR of the three observations. Input `04` remains uncovered. The reducer always takes nine clocks. A result at edge $n+9$ can launch WC1 at $n+10$ and reach the registered pad at $n+11$, where $n$ is acceptance of the registered WC0 event. Longer deadlines reuse the same countdown and byte register used during pairing. The [interface specification](docs/ARCHITECTURE_SPEC.md) describes admission, collisions and sticky errors.
+
+**Scope.** Test 18 uses a programmed NRZ envelope and a fixed byte location. The autonomous experiment below infers the period and line code within a fixed byte envelope. The controller assumes that the reference transmitter has been disconnected before enabling a reply. Nine independent pairs identify an affine map but cannot establish that an unknown device is affine or stateless. A quadratic perturbation hidden from the nine examples caused 64 errors among 256 queries in the differential test. The analogous cubic perturbation caused 32 errors and escaped all 28 two-bit checks. An independent validation set or a known device model is needed to justify deployment.
+
+### 6. Time-interleaved line-code discovery
+
+The [autonomous program](model/auto_reply.py) measures the shortest confirmed pulse interval $q$ using LEARN. It then arms all four receivers on the same falling edge with period $4q$. Receiver $j$ records eleven samples at offsets $jq+\lfloor q/2\rfloor$ within successive groups. Bit $i$ of that receiver thus holds slot $4i+j$. This reuses the four existing raw receive registers to inspect a complete 40-slot PWM frame and four guard slots.
+
+At fixed $q$, the three supported templates are disjoint. PWM requires slot 20 low. Both other formats have returned to idle there. Manchester requires slot 18 low at the start of the stop symbol, while NRZ is already idle. The program also checks every fixed slot, every Manchester pair and both middle samples of each PWM symbol. Two isolated frames must agree. The program then configures the cells at period $q$, $2q$ or $4q$ and collects pairs until rank nine, up to 32 attempts. Two further pairs must agree with the frozen basis before service starts. A new read-only instruction, `OBSERVE`, copies the interval, idle level, rank and error into an existing register.
+
+The method assumes enough transitions to expose the shortest interval, high idle gaps, a common period and encoding on both inputs, and one LSB-first byte per frame. A harmonic interval can alias one format into another. In a model counterexample, NRZ byte `0x66` at eight clocks per bit produced a 16-clock estimate. Two all-zero probes passed, but twelve consistent echo pairs reached only rank three and the program halted without driving P0. Template agreement and finite validation cannot guarantee identification under arbitrary traffic.
 
 ---
 
@@ -117,32 +139,52 @@ Hardening an IHP `RM_IHPSG13_1P_512x32_c2_bm_bist` macro inside Tiny Tapeout's s
 
 *Attribution:* `odb_stripes.py`, `odb_sram_diodes.py`, and the Netgen JSON escape workaround are adapted under Apache-2.0 from Ken Pettit (`kdp1965/ihp-um-janestreet-prism`) and Mike Kovetsky (`MikeKovetsky/protoemu`), with `odb_sram_buffers.py` adapted for Camaleón's single-macro (`MACROS=1`) architecture.
 
-### Estimated Resource Budget (`8×4` IHP CMOS5L Tiles)
+### Generic RTL resource counts
 
-| Subsystem | Flip-Flops | Notes |
-| :--- | ---: | :--- |
-| `WC0` + `WC1` (32-bit + FUZZ + `tx_shadow`) | 408 | Full-featured primary Wire Cells |
-| `WC2` + `WC3` (16-bit) | 232 | Auxiliary concurrent Wire Cells |
-| `LEARN` Engine | 210 | 4-bin histogram + 32b `ACC_AND`/`ACC_OR` |
-| `Micro-FSM` Orchestrator | 148 | 4×32b regs, PC/LINK, timers, pin override |
-| `CRC` Engine (MSB-aligned, 4b/cyc) | 96 | 0 crossbars, 0 dynamic taps |
-| `UNIT_REFLEX` Controller | 52 | 0.0 ns jitter `WC0 → WC1` reflex |
-| Host SPI + 4× FIFOs + Pad Sync/Regs | 310 | 2-FF sync + 1-FF output regs on 19 pins |
-| **Total Standard-Cell Flip-Flops** | **1,456** | **~3,600 comb cells (~16% of 32k cell budget)** |
-| **Hard SRAM Macros** | **1** | `RM_IHPSG13_1P_512x32_c2_bm_bist` (16 kbit) |
+Yosys 0.71, with the 512×32 SRAM treated as a black box, gives the following hierarchical counts. The FIFO storage alone accounts for 896 register bits.
+
+| Subsystem | Flip-flops |
+| :--- | ---: |
+| WC0 and WC1 | 766 |
+| WC2 and WC3 | 510 |
+| LEARN | 316 |
+| Micro-FSM | 354 |
+| CRC | 175 |
+| REFLEX and sticky status | 71 |
+| Host SPI, four FIFOs and pad registers | 1,112 |
+| Affine reducer and controller | 215 |
+| **Hierarchical total** | **3,519** |
+| **Flattened total** | **3,506** |
+
+With the affine unit enabled in both builds, sharing registers and narrowing the receive paths reduced the flattened count from 3,810 to 3,506 flip-flops (−304, 8.0%) and from 30,088 to 29,405 generic combinational primitives (−683, 2.3%). The micro-FSM issues one destination write per instruction and shares its registered data across destinations (−144 bits). SPI uses the completed receive accumulator directly (−88). WC2 and WC3 zero-extend 16-bit results at the read port (−64). The affine reducer reuses its final byte during the valid cycle (−8). Adding autonomous discovery to that compact baseline kept the same 3,506 flip-flops and changed the generic primitive count from 29,405 to 29,395 (+29 multiplexers, +2 OR, +1 NOT, −42 AND). The 207-word program fits the existing 512-word SRAM. Shared buses can increase fanout. These generic counts do not measure routed area or timing.
+
+```sh
+yosys -p 'read_verilog src/*.v; synth -top tt_um_lurayd_camaleon -noabc; stat'
+yosys -p 'read_verilog src/*.v; synth -top tt_um_lurayd_camaleon -flatten -noabc; check -assert; stat; select -count t:*DFF*'
+```
 
 ---
 
 ## IV. Multi-Layer Verification & Real Bugs Caught
 
-Camaleón is verified by four independent, CI-enforced layers (`.github/workflows/test.yaml`):
+Camaleón is verified by four CI verification layers (`.github/workflows/test.yaml`):
 
 | Verification Layer | Suite | Scope | Result |
 | :--- | :--- | :--- | :---: |
-| **1. Golden Model** | [`tests/test_scenarios.py`](tests/test_scenarios.py) | UART (±2% drift), SPI Master↔Target, I²C + 250-cyc stretch, WS2812, Manchester + CRC-32, LEARN→MIMIC→FUZZ, Blind UART Auto-Learn, 1-Wire + 3-FF Maj, Host SPI boot, Gapless `tx_shadow` Manchester/NRZI, 0.0 ns `REFLEX` + `soft_rst` + SPI bursts | **10 / 10 PASS** |
-| **2. RTL Simulation** | [`test/test.py`](test/test.py) | Full-chip `tt_um_lurayd_camaleon` Verilog-2005 + IHP SRAM behavioral model via `cocotb` / Icarus | **9 / 9 PASS** |
-| **3. Third-Party Oracles** | [`test/oracle/test_oracles.py`](test/oracle/test_oracles.py) | Unmodified `cocotbext-uart` (`UartSource`/`UartSink`), `cocotbext-spi` (`SpiSlaveBase`), `cocotbext-i2c` (`I2cMemory` 0x50 EEPROM) wired directly to physical DUT pads | **3 / 3 PASS** |
-| **4. Mutation Testing** | [`tests/test_mutants.py`](tests/test_mutants.py) | 18 targeted hardware fault injections across WC, LEARN, CRC, REFLEX, SPI, and top-level loopback | **18 / 18 (100.0%) KILLED** |
+| **1. Golden Model** | [`tests/test_scenarios.py`](tests/test_scenarios.py) | UART (±2% drift), SPI Master↔Target, I²C + 250-cyc stretch, WS2812, Manchester + CRC-32, LEARN→MIMIC→FUZZ, Blind UART Auto-Learn, 1-Wire + 3-FF Maj, Host SPI boot, Gapless `tx_shadow` Manchester/NRZI, REFLEX arbitration, RX overrun, reset and SPI bursts | **11 / 11 PASS** |
+| **2. RTL Simulation** | [`test/test.py`](test/test.py) | Full-chip `tt_um_lurayd_camaleon` Verilog-2005 + IHP SRAM behavioral model via `cocotb` / Icarus | **25 / 25 PASS** |
+| **3. Third-Party Oracles** | [`test/oracle/test_oracles.py`](test/oracle/test_oracles.py) | Unmodified `cocotbext-uart` (`UartSource`/`UartSink`), `cocotbext-spi` (`SpiSlaveBase`), `cocotbext-i2c` (`I2cMemory` 0x50 EEPROM) wired directly to physical DUT pads | **4 / 4 PASS** |
+| **4. Mutation Testing** | [`tests/test_mutants.py`](tests/test_mutants.py) | 18 targeted Python model mutations across WC, LEARN, CRC, REFLEX, SPI, and top-level loopback | **18 / 18 (100.0%) KILLED** |
+
+**Autonomous experiment.** Test 24 loads one image over SPI and reboots it without rewriting SRAM for NRZ at 8 clocks/bit, Manchester at 12 and PWM at 16 and 52. Each run observes four acquisition frames, ten training pairs including a duplicate, two validation pairs and three previously unseen requests. All twelve replies matched the independent pad oracle at the programmed 11-cycle deadline. Test 25 checks silence after a timeout, contradictory formats, a corrupted PWM stop at slot 38 and a wrong validation response. The [model test](tests/test_auto_reply.py) compares the assembled classifier with an enumerated dictionary of 768 valid 44-slot patterns and all 33,792 single-slot flips. Some flips yield another valid payload. This test checks template membership given sampled slots, excluding timing recovery.
+
+**Transfer across encodings.** [Test 22](test/test.py) trains the seeded CRC-8 mapping once using nine NRZ pairs. The same 93-word image reconfigures the wire cells for Manchester and then low-pulse PWM. Each stage checks a training pair with the basis frozen and queries all 247 held-out inputs in shuffled order (seed 2702). The test compares every P0 data and enable sample with an independent waveform generator. All 494 replies start 11 clocks after WC0 acceptance under concurrent CRC work. The first driven samples are at indices 94 and 93 respectively, relative to the stimulus start. Acceptance depends on the receive encoding. A Manchester symbol missing its mid-bit transition elicited no reply. The experiment assumes eight clocks per bit, idle gaps and known encoding changes. The firmware specifies the line codes.
+
+**Write isolation.** Test 23 loads two words in one FIFO3 burst, alternates register and immediate writes to distinct destinations, and checks both 16-bit receive paths through 32-bit reads. In a separate local comparison against the pre-compaction RTL, Yosys 0.71 proved all equivalence points for the micro-FSM (780), SPI slave (232) and affine reducer (175). Both versions masked inactive data outputs to zero using their respective write strobes, CSR width select or reply enable. Control outputs remained unmasked. This comparison excludes the wire cells and top-level arbitration.
+
+**Held-out experiment.** Test 18 uses the same 41-word firmware image twice. The reference is a seeded CRC-8 in one run and an XOR/rotation transform in the other. Each run trains from nine wire pairs at eight clocks per bit, then sends the 247 remaining inputs in shuffled order (seed 2701) with concurrent CRC work. The test checks every P0 data and enable cycle with no host command during the campaign. Both runs returned 247/247 correct frames, with one observed launch offset. Tests 19–21 cover a partial basis, failed validation, inconsistent training, invalid pairs and a deadline below the minimum. [The core differential test](tests/test_affine_core.py) checks 16,696 vectors including 32 random affine maps using XOR-subset enumeration. [The controller bench](test/tb_affine_control.v) checks a deadline collision and 34 reset offsets.
+
+Tests 10–17 cover FIFO reservations, duplex reload, collisions around a reply deadline, busy WC1, FIFO replay, RX overrun, command priority and reset. The Python model applies instructions directly. The RTL tests exercise the extra registered command stage and establish edge-by-edge priority. The SPI oracle uses the unmodified `SpiSlaveBase` shifter. In mode 0 the test fixture preloads the first MISO bit before the leading edge. Mode 1 uses a continuous 24-bit word, LUT value `0xFC30` and an idle value equal to the final MOSI bit to hold it across the last falling edge. [The timer bench](test/tb_bounds.v) checks signed FUZZ clipping to 2 through 65,535 clocks and LEARN at the 65,536-clock EOP boundary. [The FIFO harness](test/fifo_formal.sv) uses a separate reference queue including the pending write. Yosys SAT checked ordering, availability and backpressure for 16 steps with one data bit and arbitrary requests, pops and synchronous soft resets. This bounded check covers the FIFO with a registered producer. It does not establish eventual delivery or verify the whole controller.
 
 ### Real Hardware & Testbench Bugs Caught During v1 → v2 Hardening
 
@@ -161,9 +203,38 @@ Camaleón is verified by four independent, CI-enforced layers (`.github/workflow
 | Standard UART / SPI / I²C + Stretch | Yes | Limited | Yes | **Yes (3rd-party oracle verified)** |
 | Unforeseen PWM / 1-Wire / Manchester / NRZI | No | Jittery | Partial | **Yes (LUT4 + Dual-Split + HW RX/CDR)** |
 | Gapless Multi-Byte Streaming | Yes | No | Yes | **Yes (`tx_shadow`, 0 dead cycles)** |
-| Deterministic Turnaround Jitter | Fixed | High (ISR) | Low | **0.0 ns (`UNIT_REFLEX` hardware bypass)** |
-| Blind Unknown-Protocol Auto-Learn | No | Offline SW | No | **Yes (Pure-HW `LEARN` + 1-cyc `APPLY_LEARN`)** |
+| Deterministic Turnaround Jitter | Fixed | High (ISR) | Low | **0 cycles observed on accepted replies** |
+| Autonomous line-code discovery | Implementation dependent | Software | Implementation dependent | **NRZ, Manchester and low-pulse PWM with a fixed byte envelope** |
 | In-Line Fuzzing / Fault Injection | No | Software | Rare | **Yes (Hardware bit-flip + timing delta)** |
+
+### Quantitative Comparison vs. Conventional 256×8 Table Baseline
+
+To evaluate the hardware and sample-efficiency trade-off against a conventional lookup-table responder under identical protocol rules, [`test/table_baseline.v`](test/table_baseline.v) implements a fair 256×8 register-table core (`table_reply`) and wrapper (`iscpe_table`) matching the exact ports, pairing window, conflict detection, and abstention semantics of [`src/iscpe_affine.v`](src/iscpe_affine.v) (with no reset on the 2,048 data bits, matching `affine_reply`'s unreset basis rows). Both designs are synthesized with Yosys 0.71 (`synth -top <mod> -flatten -noabc`) and compared side-by-side in [`test/tb_table_baseline.v`](test/tb_table_baseline.v):
+
+| Metric | Camaleón (`affine_reply` / `iscpe_affine`) | Conventional Table (`table_reply` / `iscpe_table`) | Delta / Trade-off |
+| :--- | :---: | :---: | :--- |
+| **Core flip-flops** | **148** | 2,324 | **15.7× fewer** (−93.6%) |
+| **Core combinational primitives** | **433** (581 total cells) | 4,239 (6,563 total cells) | **9.8× fewer** (−89.8%) |
+| **Controller flip-flops** (same interface) | **215** | 2,391 | **11.1× fewer** (−91.0%) |
+| **Controller combinational primitives** | **1,201** (1,417 total cells) | 5,004 (7,396 total cells) | **4.17× fewer** (−76.0%) |
+| **Full-chip FF impact** | **3,506 FFs** | 5,682 FFs (+2,176 net) | **+62.1% total chip FFs** (single 1P SRAM already executes the 207-word Micro-FSM) |
+| **Scaling in payload width $N$** | $O(N^2)$ FFs · $N+1$ examples | $O(N \cdot 2^N)$ bits · $2^N$ examples | Quadratic vs. exponential |
+| **Minimum pad reply deadline** | 11 cycles (220 ns @ 50 MHz) | **3 cycles** (60 ns @ 50 MHz) | Table is 8 cycles faster below 11 cycles; identical for gaps $\ge 11$ cycles |
+| **Coverage after $k = 9$ pairs (`CRC8-Affine`)** | **256 / 256 (100%)** | 9 / 256 (3.5%) | **96.5% fewer training examples** |
+
+**Model-class trade-off:** On out-of-model non-affine transformations (degree-2 quadratic, degree-3 cubic, and a nonlinear S-Box), `k = 9` basis pairs carry zero redundancy so Camaleón incurs errors on unseen inputs before validation. Once $k \ge 16$ pairs are observed (or validation runs), Camaleón asserts `conflict = 1` and safely abstains on all 256/256 queries (0 wrong outputs), whereas a 256×8 table can memorize arbitrary non-affine maps provided all 256 pairs are explicitly observed.
+
+### Robustness Under Clock Drift, EMI Glitches, and Adversarial Traffic
+
+The reproducible campaign in [`tests/benchmark_comparison.py`](tests/benchmark_comparison.py) stresses the full autonomous stack (`LEARN` + 44-slot `_classify` + `AFF_TRAIN` + `AFF_CHECK` + 20 unseen queries) as well as programmed service-phase reception:
+
+- **Autonomous clock drift (`q = 10`):**
+  - **NRZ:** `20/20` correct replies from `0%` to `+5.0%` (`wrong = 0`); safe silence (`20/20 silent, wrong = 0`) from `-1.0%` to `-4.0%`. **Explicit quantization limit:** at `-5.0%`, `LEARN` quantizes the discrete interval to `q = 9` instead of `9.5`, passes `_classify`, and produces `20/20 wrong` relative to a nominal 50 MHz decoder.
+  - **Manchester (CDR):** `20/20` correct from `-1.0%` to `+2.0%`; safe silence (`wrong = 0`) outside that range during open-loop acquisition.
+  - **PWM:** `20/20` correct at `0%` and `+1.0%`; safe silence (`wrong = 0`) outside due to accumulated phase drift across the 40-slot open-loop probe window.
+- **Service-phase clock drift (`period = 16`, 20 queries):** Programmed NRZ achieves `20/20` from `-4.0%` to `+6.0%`, while Manchester with hardware mid-bit CDR achieves symmetric **`-6.0%` to `+6.0%`** (`20/20`), with safe silence (`wrong = 0`) beyond those bounds.
+- **EMI / line glitches (1–3 cycles injected on `P8` at `q = 10`):** Glitches of 1–2 cycles during `LEARN` are absorbed by the 3-FF hysteresis filter with `20/20` correct replies across NRZ, Manchester, and PWM (a 3-cycle glitch in NRZ `LEARN` fails consensus and halts silently with `wrong = 0`). Glitches of 1–3 cycles during `train` and `query` still yield `20/20` correct replies; glitches hitting the sampled probe slot in Manchester and PWM are caught by structural checks and rejected silently (`wrong = 0`).
+- **Adversarial & ambiguous traffic:** Harmonic aliasing (`0x66` locking `t_min = 16` at true `q = 8`, as well as `0xAA` and `0x55`) halts cleanly with `replies = 0`. Under 2-pair autonomous `AFF_CHECK`, both the degree-2 quadratic and nonlinear S-Box maps are poisoned and blocked (`silent = 20, wrong = 0`), while the degree-3 cubic perturbation escapes 2-pair validation (`17/20` correct, `3/20` wrong), matching the theoretical scope bound in Section II.5.
 
 **Honest Scope Limits:** Camaleón targets digital single-ended serial protocols up to ~12.5 Mbps (with 50 MHz system clock, `>= 4` ticks/bit for clean internal sampling) and frame payloads up to 32 bits per Wire Cell burst (chained seamlessly via `tx_shadow`). It does **not** include analog differential transceivers (USB D+/D- analog PHY, CAN transceivers, LVDS SERDES), multi-megabyte packet buffers, or clock-data recovery for multi-hundred-MHz links.
 

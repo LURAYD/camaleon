@@ -8,8 +8,9 @@ Pin mapping (Tiny Tapeout):
   uo_out[1] = HOST_IRQ
 
 SPI Commands:
-  0x01 CTRL_WRITE : [cmd, ctrl_byte] -> bit0=fsm_run, bit1=soft_rst_fifos, bit2=irq_en
-  0x02 STATUS_READ: [cmd, 0x00, 0x00] -> returns {halted, learn_done, rx_ne, stat_ne, tx_full, 3'b0}, pc[7:0]
+  0x01 CTRL_WRITE : [cmd, ctrl_byte] -> bit0=fsm_run, bit1=soft_rst_all, bit2=irq_en
+  0x41 AFFINE_READ: [cmd, 0, 0, 0, 0] -> mode/rank, flags/reason, pairs, replies
+  0x02 STATUS_READ: [cmd, 0x00, 0x00] -> returns {halted, learn_done, rx_ne, stat_ne, tx_full, wc1_reserved, rx_overrun, reflex_rejected}, pc[7:0]
   0x10 SRAM_WRITE : [cmd, addr_hi_1b, addr_lo_8b, w3, w2, w1, w0] (512x32)
   0x11 SRAM_READ  : [cmd, addr_hi_1b, addr_lo_8b, 0x00, r3, r2, r1, r0] (dummy byte then 4B)
   0x20 FIFO0_PUSH : [cmd, w3, w2, w1, w0]
@@ -31,6 +32,7 @@ CMD_FIFO3_PUSH = 0x21
 CMD_FIFO1_POP = 0x30
 CMD_FIFO2_POP = 0x31
 CMD_LEARN_READ = 0x40
+CMD_AFFINE_READ = 0x41
 
 
 @dataclass
@@ -86,6 +88,9 @@ class HostSpiSlave:
                     | ((1 if len(chip.host_rx_fifo) > 0 else 0) << 5)
                     | ((1 if len(chip.host_status_fifo) > 0 else 0) << 4)
                     | ((1 if len(chip.host_tx_fifo) >= 8 else 0) << 3)
+                    | (int(chip.wc1_reserved) << 2)
+                    | (int(chip.rx_overrun) << 1)
+                    | int(chip.reflex_rejected)
                 )
             elif bidx == 2:
                 return chip.fsm.pc & 0xFF
@@ -125,6 +130,11 @@ class HostSpiSlave:
                 return (self.word_acc >> 8) & 0xFF
             else:
                 return self.word_acc & 0xFF
+        elif cmd == CMD_AFFINE_READ:
+            if bidx == 1:
+                self.word_acc = chip.affine.status
+            if 1 <= bidx <= 4:
+                return (self.word_acc >> (8 * (4 - bidx))) & 255
         elif cmd == CMD_LEARN_READ:
             vals = [
                 chip.learn.t_min & 0xFFFFFFFF,

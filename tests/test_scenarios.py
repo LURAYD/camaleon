@@ -70,6 +70,7 @@ from model.wire_cell import (
 from model.isa import assemble_to_words
 from model.host_spi import (
     CMD_CTRL_WRITE,
+    CMD_STATUS_READ,
     CMD_FIFO0_PUSH,
     CMD_FIFO1_POP,
     CMD_SRAM_READ,
@@ -1152,10 +1153,54 @@ def test_zero_jitter_reflex_and_soft_rst() -> None:
     print(f"  PASS: REFLEX 5-frame turnaround={turnarounds[0]} clks (jitter=0.0 ns!), soft_rst & SPI 2-word burst verified!")
 
 
+def test_reflex_arbitration() -> None:
+    """Check reply ownership, the first payload and sticky status independently of SPI timing."""
+    for delay in (0, 1, 7, 8, 9, 13):
+        chip = ProtocolChip()
+        chip.reset()
+        wc0, wc1 = chip.wcs[:2]
+        wc0.mode, wc0.rx_pin, wc0.data_pin = WC_DUPLEX, 8, 1
+        wc0.period, wc0.sample_offset, wc0.frame_len = 8, 7, 1
+        wc1.mode, wc1.data_pin, wc1.period, wc1.frame_len = WC_TX, 0, 32, 1
+        chip.reflex_en = chip.reflex_fwd_payload = True
+        chip.reflex_on_match = False
+        chip.reflex_delay = delay
+        wc0.start()
+        wc0.load_tx_word(0)
+        chip.host_tx_fifo.extend([0xA0, 0xB1])
+        chip.fsm.load_program([
+            (OP_WAIT_EV, EV_WC0_DONE, 100, "@fail"),
+            (OP_WC_LOAD, 1, "FIFO0"),
+            (OP_HALT,),
+            "fail:", (OP_FIFO_PUSH, 1, 1), (OP_HALT,),
+        ])
+        events, drive = [], []
+        for tick in range(90):
+            out, oe = chip.step(0 if events else 0x7FFFF)
+            if wc0.ev_done:
+                events.append(tick)
+            if oe & 1:
+                drive.append((tick, out & 1))
+            if chip.wc1_reserved:
+                assert chip.host_tx_fifo == [0xA0, 0xB1]
+        assert events == [7, 15]
+        assert drive == [(tick, 1) for tick in range(8 + delay, 40 + delay)]
+        assert chip.fsm.halted and not chip.host_rx_fifo
+        assert chip.host_tx_fifo == [0xB1]
+        assert _spi_xfer_bytes(chip, [CMD_STATUS_READ, 0, 0])[1] & 7 == 1
+        # The rejected second frame is still unread when we rearm.
+        wc0.start()
+        chip.step(0)
+        assert _spi_xfer_bytes(chip, [CMD_STATUS_READ, 0, 0])[1] & 2
+        chip.soft_reset_subsystems()
+        assert not (chip.rx_overrun or chip.reflex_rejected or chip.wc1_reserved)
+    print("[TEST 11] PASS: REFLEX arbitration and RX overrun")
+
+
 def print_budget() -> None:
     chip = ProtocolChip()
     b = chip.estimated_budget()
-    print("\n=== ESTIMATED SILICON BUDGET (IHP 130nm CMOS5L, 8x4 tiles) ===")
+    print("\n=== GENERIC RTL COUNTS (Yosys 0.71 snapshot, autonomous responder) ===")
     for k, v in b.items():
         print(f"  {k:22s}: {v}")
 
@@ -1171,5 +1216,6 @@ if __name__ == "__main__":
     test_host_spi_boot_and_exec()
     test_gapless_manchester_and_nrzi_streaming()
     test_zero_jitter_reflex_and_soft_rst()
+    test_reflex_arbitration()
     print_budget()
-    print("\nALL 10 SCENARIO SUITES PASSED!")
+    print("\nALL 11 SCENARIO SUITES PASSED!")

@@ -3,7 +3,7 @@
 Connects unmodified external protocol endpoints directly to Camaleon's physical
 Tiny Tapeout pads at 50 MHz (no hand-rolled protocol decoders):
   1. cocotbext-uart (UartSource + UartSink): full-duplex 500 kbaud 8N1
-  2. cocotbext-spi  (SpiBus + SpiSlaveBase): full-duplex SPI Mode 0 Master -> Oracle Target
+  2. cocotbext-spi  (SpiBus + SpiSlaveBase): full-duplex SPI modes 0 and 1
   3. cocotbext-i2c  (I2cMemory):             open-drain I2C Master -> 0x50 EEPROM write
 """
 
@@ -132,13 +132,13 @@ class OracleHost:
 
 
 class OracleSpiTarget(SpiSlaveBase):
-    """Unmodified cocotbext.spi.SpiSlaveBase target (SPI Mode 1: CPOL=0, CPHA=1)."""
+    """Use the installed SpiSlaveBase shifter for both CPHA settings."""
 
-    def __init__(self, bus: SpiBus, tx_bytes: List[int]):
+    def __init__(self, bus: SpiBus, tx_bytes: List[int], cpha: bool = False):
         self._config = SpiConfig(
             word_width=8,
             cpol=False,
-            cpha=True,
+            cpha=cpha,
             msb_first=True,
             cs_active_low=True,
             data_output_idle=1,
@@ -150,7 +150,14 @@ class OracleSpiTarget(SpiSlaveBase):
     async def _transaction(self, frame_start, frame_end):
         await frame_start
         self.idle.clear()
-        for tx_b in self.tx_bytes:
+        words = self.tx_bytes
+        if not self._config.cpha:
+            # CPHA=0 samples on the first edge. _shift drives the next
+            # bit on the second edge, including across byte boundaries.
+            self._miso.value = words[0] >> 7
+            stream = int.from_bytes(bytes(words), "big") << 1
+            words = stream.to_bytes(len(words) + 1, "big")[1:]
+        for tx_b in words:
             rx_b = await self._shift(8, tx_word=tx_b)
             self.rx_bytes.append(rx_b)
         await frame_end
@@ -299,6 +306,57 @@ async def test_oracle_2_spi_cocotbext(dut):
         f"cocotbext SpiSlaveBase received {oracle_target.rx_bytes} != {mosi_expected}"
     )
     assert got_miso == miso_expected, f"DUT SPI MISO got {got_miso} != {miso_expected}"
+    assert oracle_target.idle.is_set()
+
+
+@cocotb.test()
+async def test_oracle_spi_mode1(dut):
+    """CPOL=0, CPHA=1. Launch MOSI on rising edges and hold across falling edges."""
+    cocotb.start_soon(Clock(dut.clk, 20, units="ns").start())
+    host = OracleHost(dut)
+    await host.reset(proto_mode=1)
+    bus = SpiBus(dut, sclk_name="spi_sclk", mosi_name="spi_mosi", miso_name="spi_miso", cs_name="spi_cs_n")
+    mosi = bytes([0x9F, 0x3C, 0xA5])
+    miso = bytes([0x5A, 0xE1, 0x18])
+    target = OracleSpiTarget(bus, list(miso), cpha=True)
+    # One continuous 24-bit word. At the last falling edge the pad returns
+    # to idle, so keep the last MOSI value through that edge.
+    await host.load_program([
+        (OP_PIN_SET, 8, 8, 8),
+        (OP_CFG_WC, 0, "data_pin", 1),
+        (OP_CFG_WC, 0, "rx_pin", 2),
+        (OP_CFG_WC, 0, "clk_pin", 0),
+        (OP_CFG_WC, 0, "clk_idle", 0),
+        (OP_CFG_WC, 0, "drive_when_idle", True),
+        (OP_CFG_WC, 0, "idle_out", mosi[-1] & 1),
+        (OP_CFG_WC, 0, "mode", WC_DUPLEX),
+        (OP_CFG_WC, 0, "bit_order", 1),
+        (OP_CFG_WC, 0, "period", 24),
+        (OP_CFG_WC, 0, "t_split0", 12),
+        (OP_CFG_WC, 0, "t_split1", 12),
+        (OP_CFG_WC, 0, "lut4", 0xFC30),  # phase ? raw : prev
+        (OP_CFG_WC, 0, "sample_offset", 20),
+        (OP_CFG_WC, 0, "frame_len", 24),
+        (OP_WC_LOAD, 0, "FIFO0"),
+        (OP_PIN_SET, 8, 0, 8),
+        (OP_SLEEP, 8),
+        (OP_START_WC, 1),
+        (OP_WAIT_EV, EV_WC0_DONE, 2000, "@fail"),
+        (OP_WC_READ, 0, "FIFO1", "payload"),
+        (OP_PIN_SET, 8, 8, 8),
+        (OP_SLEEP, 8),
+        (OP_HALT,),
+        "fail:", (OP_HALT,),
+    ])
+    await host.push_fifo0(int.from_bytes(mosi, "big"))
+    await host.start_fsm()
+    for _ in range(3000):
+        await RisingEdge(dut.clk)
+        if host.halted():
+            break
+    assert host.halted() and target.idle.is_set()
+    assert bytes(target.rx_bytes) == mosi
+    assert await host.pop_fifo1() == int.from_bytes(miso, "big")
 
 
 @cocotb.test()

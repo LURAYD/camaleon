@@ -47,6 +47,12 @@ module iscpe_wire_cell #(
 
     // Streaming shadow backpressure status
     output wire        shadow_full,
+    output wire        tx_ready,
+    output wire        byte_match,
+    output wire        affine_tx,
+    input  wire        rx_consume,
+    input  wire        rx_read_raw,
+    output wire        rx_lost,
 
     // Combinational pin ownership & drive outputs (registered at top-level pad FFs)
     output wire        owns_data,
@@ -60,8 +66,8 @@ module iscpe_wire_cell #(
     output reg         oe_clk,
 
     // Readback & event flags
-    output reg  [31:0] rx_raw,
-    output reg  [31:0] rx_payload,
+    output wire [31:0] rx_raw,
+    output wire [31:0] rx_payload,
     output reg  [ 5:0] mismatch_cnt,
     output reg         match_ok,
     output reg         ev_done,
@@ -93,7 +99,12 @@ module iscpe_wire_cell #(
   localparam [4:0] PIN_NONE = 5'd31;
   localparam IDX_W = (MAX_BITS > 16) ? 5 : 4;
   localparam [5:0] MAX_BITS_6 = MAX_BITS[5:0];
-  localparam [31:0] DATA_MASK32 = (MAX_BITS == 32) ? 32'hFFFF_FFFF : ((32'h1 << MAX_BITS) - 32'h1);
+  localparam [MAX_BITS-1:0] BIT_ONE = {{(MAX_BITS-1){1'b0}}, 1'b1};
+
+  // Keep the ISA read port at 32 bits and store only implemented bits.
+  reg [MAX_BITS-1:0] rx_raw_q, rx_payload_q;
+  assign rx_raw     = {{(32-MAX_BITS){1'b0}}, rx_raw_q};
+  assign rx_payload = {{(32-MAX_BITS){1'b0}}, rx_payload_q};
 
   // Configuration registers
   reg [ 4:0] data_pin;
@@ -190,8 +201,11 @@ module iscpe_wire_cell #(
   wire fuzz_hit      = (HAS_FUZZ != 0) && fuzz_en && (lidx5 == fuzz_bit);
   wire raw_tx_bit    = (fuzz_hit && fuzz_invert) ? ~raw_tx_base : raw_tx_base;
 
-  wire signed [16:0] period_sum = $signed({1'b0, period}) + $signed({{9{fuzz_delta[7]}}, fuzz_delta});
-  wire [15:0] eff_period = fuzz_hit ? ((period_sum < 17'sd2) ? 16'd2 : period_sum[15:0]) : period;
+  // 65535 + 127 requires 18 signed bits before clipping to the timer range.
+  wire signed [17:0] period_sum = $signed({2'b00, period}) + $signed({{10{fuzz_delta[7]}}, fuzz_delta});
+  wire [15:0] eff_period = !fuzz_hit ? period :
+                           (period_sum < 18'sd2) ? 16'd2 :
+                           (period_sum > 18'sd65535) ? 16'hffff : period_sum[15:0];
 
   wire [15:0] cur_split    = raw_tx_bit ? t_split1 : t_split0;
   wire        cur_phase    = (timer >= cur_split);
@@ -335,6 +349,27 @@ module iscpe_wire_cell #(
   wire [5:0] next_bit_idx  = bit_idx + 6'd1;
   wire       finishing     = adv_en && (next_bit_idx >= frame_len);
   wire       shadow_reload = finishing && (HAS_SHADOW != 0) && is_tx_mode && (tx_shadow_valid || load_tx);
+  assign tx_ready = is_tx_mode && !active && !armed;
+  // Unit 7 only consumes eight extracted LSB-first payload bits.
+  assign byte_match = (mode == WC_RX_MATCH) && !bit_order && (rx_pay_idx == 8);
+  assign affine_tx = tx_ready && (data_pin == 0) && (clk_pin == PIN_NONE) &&
+                     (clk_src == CLK_INTERNAL) && (period >= 2) &&
+                     ((mode == WC_TX_MIMIC) || ((mode == WC_TX) && frame_len == 8));
+
+  // Single completed result. A read at a replacement edge consumes the
+  // previous result, and the new one remains unread.
+  reg rx_unread;
+  wire rx_replace = !csr_wr && (apply_learn || cmd_start ||
+                               (!cmd_stop && finishing));
+  // With a shadow frame active, raw already belongs to the next frame.
+  wire rx_ack = rx_consume || (rx_read_raw && !active);
+  assign rx_lost = rx_unread && !rx_ack && rx_replace;
+  always @(posedge clk) begin
+    if (!rst_n || soft_rst) rx_unread <= 1'b0;
+    else if (rx_replace) rx_unread <= !apply_learn && !cmd_start && is_rx_mode;
+    else if (rx_ack) rx_unread <= 1'b0;
+  end
+
   wire       bit_err_now   = rec_en && (rec_extra_err || ((mode == WC_RX_MATCH) && stat_mask_bit && (rec_bit != stat_val_bit)));
   wire [5:0] final_err_cnt = (bit_err_now && (mismatch_cnt < 6'd63)) ? (mismatch_cnt + 6'd1) : mismatch_cnt;
 
@@ -376,8 +411,8 @@ module iscpe_wire_cell #(
       tx_data           <= {MAX_BITS{1'b0}};
       tx_shadow         <= {MAX_BITS{1'b0}};
       tx_shadow_valid   <= 1'b0;
-      rx_raw            <= 32'd0;
-      rx_payload        <= 32'd0;
+      rx_raw_q <= {MAX_BITS{1'b0}};
+      rx_payload_q <= {MAX_BITS{1'b0}};
       mismatch_cnt      <= 6'd0;
       match_ok          <= 1'b0;
       bit_idx           <= 6'd0;
@@ -477,8 +512,8 @@ module iscpe_wire_cell #(
         resynced_this_bit <= 1'b0;
         in_pulse          <= 1'b0;
         stretch_wait_cnt  <= 2'd0;
-        rx_raw            <= 32'd0;
-        rx_payload        <= 32'd0;
+        rx_raw_q <= {MAX_BITS{1'b0}};
+        rx_payload_q <= {MAX_BITS{1'b0}};
         mismatch_cnt      <= 6'd0;
         match_ok          <= 1'b0;
       end else if (cmd_stop) begin
@@ -489,8 +524,8 @@ module iscpe_wire_cell #(
       end else if (cmd_start) begin
         if (load_tx) tx_data <= load_tx_data[MAX_BITS-1:0];
         tx_shadow_valid   <= 1'b0;
-        rx_raw            <= 32'd0;
-        rx_payload        <= 32'd0;
+        rx_raw_q <= {MAX_BITS{1'b0}};
+        rx_payload_q <= {MAX_BITS{1'b0}};
         mismatch_cnt      <= 6'd0;
         match_ok          <= 1'b0;
         bit_idx           <= 6'd0;
@@ -595,7 +630,7 @@ module iscpe_wire_cell #(
               prev_bit <= rx_in;
             end
             if (rec_bit && (logical_idx < MAX_BITS_6)) begin
-              rx_raw[lidx5] <= 1'b1;
+              rx_raw_q[lidx_n] <= 1'b1;
             end
             if (bit_err_now && (mismatch_cnt < 6'd63)) begin
               mismatch_cnt <= mismatch_cnt + 6'd1;
@@ -603,13 +638,13 @@ module iscpe_wire_cell #(
             if ((mode == WC_RX_MATCH) && !stat_mask_bit) begin
               if (!bit_order) begin
                 if (rec_bit && ({1'b0, rx_pay_idx} < MAX_BITS_6)) begin
-                  rx_payload[rx_pay_idx] <= 1'b1;
+                  rx_payload_q[rx_pay_idx[IDX_W-1:0]] <= 1'b1;
                 end
                 if (rx_pay_idx < 5'd31) begin
                   rx_pay_idx <= rx_pay_idx + 5'd1;
                 end
               end else begin
-                rx_payload <= {rx_payload[30:0], rec_bit} & DATA_MASK32;
+                rx_payload_q <= {rx_payload_q[MAX_BITS-2:0], rec_bit};
               end
             end
           end
@@ -635,7 +670,7 @@ module iscpe_wire_cell #(
                 ev_match <= (final_err_cnt <= err_tol);
                 ev_err   <= (final_err_cnt >  err_tol);
               end else begin
-                rx_payload <= (rec_en && rec_bit && (logical_idx < MAX_BITS_6)) ? (rx_raw | (32'h1 << lidx5)) : rx_raw;
+                rx_payload_q <= (rec_en && rec_bit && (logical_idx < MAX_BITS_6)) ? (rx_raw_q | (BIT_ONE << lidx_n)) : rx_raw_q;
               end
 
               if (shadow_reload) begin
@@ -651,8 +686,8 @@ module iscpe_wire_cell #(
                   tx_data         <= load_tx_data[MAX_BITS-1:0];
                   tx_shadow_valid <= 1'b0;
                 end
-                rx_raw            <= 32'd0;
-                rx_payload        <= 32'd0;
+                // Preserve the completed duplex payload for the ev_done reader.
+                rx_raw_q <= {MAX_BITS{1'b0}};
                 mismatch_cnt      <= 6'd0;
                 match_ok          <= 1'b0;
                 bit_idx           <= 6'd0;

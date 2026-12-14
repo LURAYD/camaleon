@@ -229,19 +229,19 @@ class LearnUnit:
         # Track secondary pin response latency from last edge of primary frame!
         if self.state == LEARN_CAPTURE and self.pin_secondary != PIN_NONE and self.resp_delay == 0:
             if edge2 and self.in_frame and sig == self.idle_lvl and self.since_edge > 0:
-                self.resp_delay = self.since_edge + 1
+                self.resp_delay = min(0xFFFF, self.since_edge + 1)
 
         if self.state == LEARN_CAL:
             if sig:
                 self.high_time += 1
             else:
                 self.low_time += 1
-            self.pulse_timer += 1
+            self.pulse_timer = min(0xFFFFF, self.pulse_timer + 1)
 
             if edge:
                 w = self.pulse_timer
                 self.pulse_timer = 0
-                if w >= self.glitch_min:
+                if self.glitch_min <= w <= 0xFFFF:
                     self._insert_bin(w)
                     self.valid_pulses += 1
             else:
@@ -274,7 +274,7 @@ class LearnUnit:
                 if edge:
                     self.since_edge = 0
                 else:
-                    self.since_edge += 1
+                    self.since_edge = min(0xFFFFF, self.since_edge + 1)
 
                 # Sample near center of bit cell (t_min // 2) using 3-sample majority vote
                 half = max(1, self.t_min >> 1)
