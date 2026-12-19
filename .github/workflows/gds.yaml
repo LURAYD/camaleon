@@ -17,6 +17,10 @@ jobs:
         uses: TinyTapeout/tt-gds-action@ttihp27a
         with:
           pdk: ihp-sg13cmos5l
+          # The action's default moved to LibreLane 3.1.0rc1 (with a newer IHP PDK) around
+          # 2026-12-12. With it, IRDropReport fails on VPWR/VGND connectivity over the SRAM
+          # and hold repair inserts ~11k buffers. Other 8x4 IHP SRAM designs pin 3.1.0.dev4.
+          librelane-version: '3.1.0.dev4'
 
   precheck:
     needs: gds
