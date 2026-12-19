@@ -4,6 +4,7 @@
  * - Combinational drive outputs registered once at top-level pads (zero last-bit truncation)
  * - Zero-dead-cycle double-buffered packet streaming via tx_shadow (HAS_SHADOW=1)
  * - Hardware Manchester IEEE 802.3 RX (+ mid-bit CDR phase lock) & USB NRZI RX (rx_enc)
+ * - Bit stuffing (CSR 30): after N counted bits TX inserts, and RX removes and checks, a complement bit
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -138,6 +139,8 @@ module iscpe_wire_cell #(
   reg        rx_pwm_mode;
   reg        rx_pwm_inv;
   reg [ 1:0] rx_enc;
+  reg [ 2:0] stuff_len;   // 0 = off, else run length that triggers a stuff bit
+  reg        stuff_ones;  // 1 = count ones (USB, HDLC), 0 = count equal bits (CAN)
 
   // Runtime state
   reg        active;
@@ -159,6 +162,10 @@ module iscpe_wire_cell #(
   reg        resynced_this_bit;
   reg        in_pulse;
   reg [ 1:0] stretch_wait_cnt;
+  reg [ 2:0] run_cnt;
+  reg        run_bit;
+  reg        stuff_slot;   // current bit slot carries a stuff bit
+  reg        slot_rx_q;    // last decoded RX bit of the slot
 
   wire _unused_wc = &{load_tx_data, learn_static_val, learn_static_mask, csr_wdata32, tx_shadow, tx_shadow_valid, 1'b0};
 
@@ -198,8 +205,10 @@ module iscpe_wire_cell #(
   wire tx_pay_bit    = ({1'b0, payload_idx} < MAX_BITS_6) ? tx_data[pay_idx_n] : 1'b0;
 
   wire raw_tx_base   = (mode == WC_TX_MIMIC) ? (stat_mask_bit ? stat_val_bit : tx_pay_bit) : tx_data_bit;
-  wire fuzz_hit      = (HAS_FUZZ != 0) && fuzz_en && (lidx5 == fuzz_bit);
-  wire raw_tx_bit    = (fuzz_hit && fuzz_invert) ? ~raw_tx_base : raw_tx_base;
+  wire stuff_val     = stuff_ones ? 1'b0 : ~run_bit;
+  wire fuzz_hit      = (HAS_FUZZ != 0) && fuzz_en && (lidx5 == fuzz_bit) && !stuff_slot;
+  wire raw_tx_bit    = stuff_slot ? stuff_val :
+                       (fuzz_hit && fuzz_invert) ? ~raw_tx_base : raw_tx_base;
 
   // 65535 + 127 requires 18 signed bits before clipping to the timer range.
   wire signed [17:0] period_sum = $signed({2'b00, period}) + $signed({{10{fuzz_delta[7]}}, fuzz_delta});
@@ -346,8 +355,16 @@ module iscpe_wire_cell #(
     end
   end
 
+  // Bit stuffing: the run is counted at the end of each data slot.
+  wire       stuff_en      = (stuff_len != 3'd0);
+  wire       slot_bit      = is_rx_only ? (rec_en ? rec_bit : slot_rx_q) : raw_tx_bit;
+  wire       run_same      = stuff_ones ? slot_bit : (slot_bit == run_bit);
+  wire [2:0] run_next      = run_same ? (run_cnt + 3'd1) : (stuff_ones ? 3'd0 : 3'd1);
+  wire       stuff_trig    = stuff_en && !stuff_slot && (run_next == stuff_len);
+
   wire [5:0] next_bit_idx  = bit_idx + 6'd1;
-  wire       finishing     = adv_en && (next_bit_idx >= frame_len);
+  wire       finishing     = adv_en && ((stuff_en && stuff_slot) ? (bit_idx >= frame_len)
+                                                                 : ((next_bit_idx >= frame_len) && !stuff_trig));
   wire       shadow_reload = finishing && (HAS_SHADOW != 0) && is_tx_mode && (tx_shadow_valid || load_tx);
   assign tx_ready = is_tx_mode && !active && !armed;
   // Unit 7 only consumes eight extracted LSB-first payload bits.
@@ -370,7 +387,9 @@ module iscpe_wire_cell #(
     else if (rx_ack) rx_unread <= 1'b0;
   end
 
-  wire       bit_err_now   = rec_en && (rec_extra_err || ((mode == WC_RX_MATCH) && stat_mask_bit && (rec_bit != stat_val_bit)));
+  wire       bit_err_now   = rec_en && (rec_extra_err ||
+                               (stuff_slot ? (rec_bit != stuff_val)
+                                           : ((mode == WC_RX_MATCH) && stat_mask_bit && (rec_bit != stat_val_bit))));
   wire [5:0] final_err_cnt = (bit_err_now && (mismatch_cnt < 6'd63)) ? (mismatch_cnt + 6'd1) : mismatch_cnt;
 
   always @(posedge clk) begin
@@ -405,6 +424,12 @@ module iscpe_wire_cell #(
       rx_pwm_mode       <= 1'b0;
       rx_pwm_inv        <= 1'b0;
       rx_enc            <= RX_ENC_NRZ;
+      stuff_len         <= 3'd0;
+      stuff_ones        <= 1'b0;
+      run_cnt           <= 3'd0;
+      run_bit           <= 1'b0;
+      stuff_slot        <= 1'b0;
+      slot_rx_q         <= 1'b0;
 
       active            <= 1'b0;
       armed             <= 1'b0;
@@ -474,6 +499,10 @@ module iscpe_wire_cell #(
           5'd27: rx_pwm_mode     <= cfg16[0];
           5'd28: rx_pwm_inv      <= cfg16[0];
           5'd29: rx_enc          <= cfg16[1:0];
+          5'd30: begin
+            stuff_len  <= cfg16[2:0];
+            stuff_ones <= cfg16[3];
+          end
           default: ;
         endcase
       end else if (apply_learn) begin
@@ -498,6 +527,11 @@ module iscpe_wire_cell #(
         err_tol           <= 6'd0;
         rx_pwm_mode       <= 1'b0;
         rx_enc            <= RX_ENC_NRZ;
+        stuff_len         <= 3'd0;
+        run_cnt           <= 3'd0;
+        run_bit           <= 1'b0;
+        stuff_slot        <= 1'b0;
+        slot_rx_q         <= 1'b0;
         active            <= 1'b0;
         armed             <= 1'b0;
         tx_shadow_valid   <= 1'b0;
@@ -538,6 +572,10 @@ module iscpe_wire_cell #(
         in_pulse          <= 1'b0;
         stretch_wait_cnt  <= 2'd0;
         rx_hist           <= raw_rx_in ? 2'b11 : 2'b00;
+        run_cnt           <= 3'd0;
+        run_bit           <= 1'b0;
+        stuff_slot        <= 1'b0;
+        slot_rx_q         <= 1'b0;
         prev_rx_in        <= raw_rx_in;
         prev_clk_in       <= clk_in;
         prev_bit          <= idle_out;
@@ -626,14 +664,17 @@ module iscpe_wire_cell #(
 
           // Record RX bit on the fly
           if (rec_en) begin
+            slot_rx_q <= rec_bit;
             if (rec_update_nrzi) begin
               prev_bit <= rx_in;
             end
-            if (rec_bit && (logical_idx < MAX_BITS_6)) begin
-              rx_raw_q[lidx_n] <= 1'b1;
-            end
             if (bit_err_now && (mismatch_cnt < 6'd63)) begin
               mismatch_cnt <= mismatch_cnt + 6'd1;
+            end
+          end
+          if (rec_en && !stuff_slot) begin
+            if (rec_bit && (logical_idx < MAX_BITS_6)) begin
+              rx_raw_q[lidx_n] <= 1'b1;
             end
             if ((mode == WC_RX_MATCH) && !stat_mask_bit) begin
               if (!bit_order) begin
@@ -651,13 +692,25 @@ module iscpe_wire_cell #(
 
           // Advance bit index & handle frame completion / 0-dead-cycle shadow reload
           if (adv_en) begin
-            if ((mode == WC_TX_MIMIC) && !stat_mask_bit) begin
-              payload_idx <= payload_idx + 5'd1;
+            if (stuff_en && stuff_slot) begin
+              // The stuff bit starts the next run (equal bits) or breaks the run of ones.
+              stuff_slot <= 1'b0;
+              run_bit    <= stuff_val;
+              run_cnt    <= stuff_ones ? 3'd0 : 3'd1;
+            end else begin
+              if (stuff_en) begin
+                run_bit    <= slot_bit;
+                run_cnt    <= run_next;
+                stuff_slot <= stuff_trig;
+              end
+              if ((mode == WC_TX_MIMIC) && !stat_mask_bit) begin
+                payload_idx <= payload_idx + 5'd1;
+              end
+              bit_idx <= next_bit_idx;
             end
             if (!(is_rx_only && (rx_enc == RX_ENC_NRZI))) begin
               prev_bit <= adv_last_line;
             end
-            bit_idx           <= next_bit_idx;
             timer             <= 16'd0;
             sampled_this_bit  <= 1'b0;
             resynced_this_bit <= 1'b0;

@@ -144,6 +144,7 @@ WC_CSR_IDS: Dict[str, int] = {
     "rx_pwm_mode": 27,
     "rx_pwm_inv": 28,
     "rx_enc": 29,
+    "stuff": 30,          # {ones_only[3], run_len[2:0]}; run_len 0 = off
 }
 WC_CSR_NAMES: Dict[int, str] = {v: k for k, v in WC_CSR_IDS.items()}
 WC_32B_CSRS = {"static_val", "static_mask"}
@@ -520,7 +521,12 @@ def disassemble_word(w: int) -> str:
         msel = (w >> 22) & 3
         cid = (w >> 16) & 0x3F
         imm = w & 0xFFFF
-        return f"CFG_REG u={unit} msel={msel} csr={cid} val=0x{imm:04x}"
+        names = {UNIT_LEARN: ("LEARN", LEARN_CSR_NAMES), UNIT_CRC: ("CRC", CRC_CSR_NAMES),
+                 UNIT_REFLEX: ("REFLEX", REFLEX_CSR_NAMES),
+                 UNIT_AFFINE: ("AFFINE", {v: k for k, v in AFFINE_CSR_IDS.items()})}
+        uname, csrs = names.get(unit, (f"WC{unit}", WC_CSR_NAMES))
+        src = f"R{imm & 3}" if msel == 2 else f"0x{imm:04x}" + (" (hi)" if msel == 1 else "")
+        return f"CFG {uname}.{csrs.get(cid, cid)} = {src}"
     if op == BIN_START_WC:
         return f"START_WC 0x{w & 0xF:x}"
     if op == BIN_WAIT_EV:
@@ -530,4 +536,5 @@ def disassemble_word(w: int) -> str:
         return f"JMP {cond}, {w & 0x1FF}"
     if op == BIN_DJNZ:
         return f"DJNZ R{(w >> 25) & 3}, {w & 0x1FF}"
-    return f"OP_{op:02x}(0x{w:08x})"
+    name = next((k[4:] for k, v in globals().items() if k.startswith("BIN_") and v == op), f"OP_{op:02x}")
+    return f"{name} (0x{w & 0x7FFFFFF:07x})"

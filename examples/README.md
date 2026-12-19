@@ -1,0 +1,52 @@
+# Programming Camaleón
+
+A Camaleón program is a list of 32-bit words in the 512×32 SRAM. The micro-FSM executes it one instruction at a time. It configures the four **wire cells** (WC0–WC3), which generate and sample the waveforms with cycle-exact timing. The FSM does not toggle pins bit by bit. It sets a cell's line code, timing and frame template, starts it, and waits for an event. Supporting a new protocol therefore means writing a new program, not changing the hardware.
+
+## Toolchain
+
+The assembler is [`model/isa.py`](../model/isa.py). A program is a Python list of tuples `(MNEMONIC, args...)` plus `"label:"` strings. Branch targets are written `"@label"`. `assemble_to_words()` expands macros (for example 32-bit immediates and `WAIT_EV` with a timeout), resolves labels and returns the SRAM image. `disassemble_word()` decodes a word back to text.
+
+```sh
+python examples/build.py uart          # writes examples/build/uart.hex (one word per line)
+python examples/build.py i2c_write -l  # also prints the disassembly
+```
+
+`build.py` also prints the host SPI bytes that load the image and start the FSM.
+
+## Example programs
+
+| Name | File | Protocol | Size | Verified by |
+| --- | --- | --- | ---: | --- |
+| `uart` | [uart.py](uart.py) | UART 8N1 TX on P0 and RX on P8 at the same time, 115200 baud | 36 words | `test_uart_full_duplex_and_drift` (±2 % baud error) |
+| `spi_controller` | [spi.py](spi.py) | SPI mode 0 controller, 2.5 MHz, CS# by firmware | 27 words | `test_spi_master_and_target` |
+| `spi_target` | [spi.py](spi.py) | SPI mode 0 target clocked by the external SCLK | 17 words | same test, two chips wired together |
+| `i2c_write` | [i2c.py](i2c.py) | I²C controller write, ~416 kHz, open drain, ACK readback, clock stretching | 40 words | `test_i2c_master_with_clock_stretching` |
+| `auto_reply` | [../model/auto_reply.py](../model/auto_reply.py) | Detects NRZ, Manchester or PWM, then learns and answers a byte protocol | 207 words | RTL tests 24–25, `tests/test_auto_reply.py` |
+
+The scenario tests in [`tests/test_scenarios.py`](../tests/test_scenarios.py) load exactly these programs and check every pin against independent bus models. The same tests also contain programs for WS2812, 1-Wire, Manchester with CRC-32, USB-style NRZI and the LEARN demo.
+
+## Loading a program from the host
+
+The host talks SPI mode 0 on `ui_in[2:0]` (SCK, MOSI, CS_N) and `uo_out[0]` (MISO). Each line below is one CS# transaction:
+
+1. `10 00 00 w0[31:24] w0[23:16] ... ` writes the SRAM from address 0. The address increments automatically.
+2. `20 b3 b2 b1 b0` pushes a 32-bit word into FIFO0 (data to transmit). Repeat as needed.
+3. `01 05` sets `fsm_run` and `irq_en`. The program starts at address 0.
+4. `30 00 00 00 00` pops a received word from FIFO1, and `31 ...` pops a status word from FIFO2. `HOST_IRQ` (`uo_out[1]`) rises when the FSM halts or a FIFO has data.
+
+The full command list is in [ARCHITECTURE_SPEC.md §4](../docs/ARCHITECTURE_SPEC.md#4-host-spi-protocol).
+
+## Writing a new protocol
+
+Most protocols are a few register writes followed by a loop:
+
+1. **Pins.** Set `data_pin`, `rx_pin` and `clk_pin` (P0–P18, or `PIN_NONE`). Set `open_drain` and `clk_open_drain` for wired-AND buses.
+2. **Line code.** `lut4` decides what the line looks like for each bit. Use `0xFF00` for NRZ, `0xCC33` for Manchester, `0xF00F` for NRZI and `0x3333` or `0xCCCC` for pulse-width codes. `t_split0` and `t_split1` place the transition inside a bit, separately for 0 and 1. That is how WS2812 gets its 400 ns and 800 ns high times.
+3. **Timing.** `period` is the bit time in clock cycles (50 MHz, 20 ns). `sample_offset` is where RX samples. `clk_src` chooses an internal clock, an external clock edge, or an internal clock that waits while another device holds the line low (I²C clock stretching).
+4. **Bit stuffing.** Write `stuff` = `0b1110` for USB (insert a 0 after six 1s) or `0b0101` for CAN (insert the opposite bit after five equal bits). The cell inserts stuff bits on TX and checks and removes them on RX.
+5. **Framing.** `frame_len` sets the number of bits, up to 32 on WC0/WC1 and 16 on WC2/WC3. `static_mask` and `static_val` mark fixed bits such as start, stop and sync. The cell inserts them on TX (`WC_TX_MIMIC`) and checks them on RX (`WC_RX_MATCH`).
+6. **Loop.** Use `WC_LOAD` to load data, `START_WC` to start one or more cells in the same cycle, `WAIT_EV` to wait for the done or match event with a timeout, and `WC_READ` to read the result into a register or FIFO.
+
+For example, the Manchester program in `test_gapless_manchester_and_nrzi_streaming` has the same structure as the UART example. It differs in `lut4 = 0xCC33` on the transmitter and `rx_enc = RX_ENC_MANCHESTER` on the receiver, which turns on the hardware mid-bit decoder and clock recovery.
+
+Programs run on the cycle-accurate Python model with `ProtocolChip().fsm.load_program(prog)` and `chip.step(bus)`. The tests show how to wire pins to bus models. The cocotb tests in [`test/test.py`](../test/test.py) load the same images into the RTL through the host SPI port.

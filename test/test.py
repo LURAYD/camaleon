@@ -1432,3 +1432,31 @@ async def test_25_autonomous_reject(dut):
         assert status[-1] == 0
         if fault == "teacher":
             assert status[1] & 0x10
+
+
+@cocotb.test()
+async def test_26_bit_stuffing(dut):
+    """USB NRZI and CAN bit stuffing on the pads, against the reference stuffer of the model tests."""
+    sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "tests")))
+    from test_bit_stuffing import PIN, cases, check_case, stuff_program
+
+    cocotb.start_soon(Clock(dut.clk, 20, units="ns").start())
+    h = DutHarness(dut)
+    for case in cases():
+        name, words, width, frames, lut, enc, ts, rs, rx_len, _wire = case
+        await h.reset()
+        await h.load_program(stuff_program(width, frames, lut, enc, ts, rs, rx_len))
+        for w in words:
+            await h.push_fifo0(w)
+        await h.start_fsm()
+        line = []
+        for _ in range(4000):
+            line.append((await h.step()) >> PIN & 1)
+            if h.halted():
+                break
+        assert h.halted(), f"{name}: program did not halt"
+        t0 = next(i for i in range(1, len(line)) if line[i - 1] == 1 and line[i] == 0)
+        rx = [await h.pop_fifo1()]
+        st = [await h.pop_fifo2()]
+        check_case(case, line, t0, rx, st)
+        dut._log.info("bit stuffing %s passed", name)

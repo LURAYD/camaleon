@@ -172,6 +172,9 @@ class MicroFSM:
                 setattr(wc, attr, val32 & 0x7)
             elif attr in ("clk_src", "rx_start_edge", "rx_enc"):
                 setattr(wc, attr, val32 & 0x3)
+            elif attr == "stuff":
+                wc.stuff_len = val32 & 0x7
+                wc.stuff_ones = (val32 >> 3) & 1
         elif unit == UNIT_LEARN:
             attr = LEARN_CSR_NAMES[csr_id]
             setattr(chip.learn, attr, val32)

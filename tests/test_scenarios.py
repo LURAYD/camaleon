@@ -6,7 +6,7 @@ Proves on one unchanged hardware architecture:
 3. I2C Master with open-drain START/STOP, ACK/NACK, AND real 250-cycle clock stretching!
 4. Unforeseen protocols with ZERO hardware changes:
    a) WS2812 LED driver (dual-split T_SPLIT0/T_SPLIT1 waveform verified against datasheet)
-   b) 10BASE-T Ethernet Manchester TX + IEEE 802.3 CRC-32 (verified against zlib.crc32)
+   b) Manchester TX at 8.33 Mbps (IEEE 802.3 polarity) + IEEE 802.3 CRC-32 (verified against zlib.crc32)
 5. STAR DEMO: LEARN -> APPLY_LEARN -> MIMIC -> FUZZ on a completely unknown 16-bit
    proprietary protocol with EMI glitches and a 120-cycle secondary-pin response!
 """
@@ -68,6 +68,7 @@ from model.wire_cell import (
     WC_TX_MIMIC,
 )
 from model.isa import assemble_to_words
+from examples import i2c as i2c_example, spi as spi_example, uart as uart_example
 from model.host_spi import (
     CMD_CTRL_WRITE,
     CMD_STATUS_READ,
@@ -93,45 +94,7 @@ def test_uart_full_duplex_and_drift() -> None:
 
         # P0 = TX, P8 = RX (dedicated input)
         # Program: transmit 4 bytes from FIFO0 via WC0 while WC1 receives 4 bytes in parallel!
-        prog = [
-            (OP_CFG_WC, 0, "data_pin", 0),
-            (OP_CFG_WC, 0, "clk_pin", PIN_NONE),
-            (OP_CFG_WC, 0, "mode", WC_TX_MIMIC),
-            (OP_CFG_WC, 0, "bit_order", 0),
-            (OP_CFG_WC, 0, "period", period),
-            (OP_CFG_WC, 0, "t_split0", period // 2),
-            (OP_CFG_WC, 0, "t_split1", period // 2),
-            (OP_CFG_WC, 0, "lut4", LUT_NRZ),
-            (OP_CFG_WC, 0, "frame_len", 10),
-            (OP_CFG_WC, 0, "static_mask", 0b10_0000_0001),  # bit0=Start(0), bit9=Stop(1)
-            (OP_CFG_WC, 0, "static_val",  0b10_0000_0000),
-            (OP_CFG_WC, 0, "idle_out", 1),
-            (OP_CFG_WC, 0, "drive_when_idle", True),
-            # WC1: UART RX_MATCH on P8
-            (OP_CFG_WC, 1, "data_pin", PIN_NONE),
-            (OP_CFG_WC, 1, "rx_pin", 8),
-            (OP_CFG_WC, 1, "clk_pin", PIN_NONE),
-            (OP_CFG_WC, 1, "mode", WC_RX_MATCH),
-            (OP_CFG_WC, 1, "bit_order", 0),
-            (OP_CFG_WC, 1, "period", period),
-            (OP_CFG_WC, 1, "sample_offset", period // 2),
-            (OP_CFG_WC, 1, "rx_start_edge", RX_START_FALLING),
-            (OP_CFG_WC, 1, "frame_len", 10),
-            (OP_CFG_WC, 1, "static_mask", 0b10_0000_0001),
-            (OP_CFG_WC, 1, "static_val",  0b10_0000_0000),
-            (OP_CFG_WC, 1, "err_tol", 0),
-            (OP_LDI, "R0", 4),
-            "loop:",
-            (OP_WC_LOAD, 0, "FIFO0"),
-            (OP_START_WC, 0b0011),        # Start WC0 (TX) and WC1 (RX) simultaneously!
-            (OP_WAIT_EV, EV_WC0_DONE, 20000, "@done"),
-            (OP_WAIT_EV, EV_WC1_DONE, 20000, "@done"),
-            (OP_WC_READ, 1, "FIFO1", "payload"),
-            (OP_WC_READ, 1, "FIFO2", "match"),
-            (OP_DJNZ, "R0", "@loop"),
-            "done:",
-            (OP_HALT,),
-        ]
+        prog = uart_example.program(period, n_bytes=4)
         chip.fsm.load_program(prog)
         tx_bytes = [0x55, 0xA3, 0x00, 0xFF]
         rx_bytes = [0x4A, 0x53, 0x21, 0x7E]  # "JS!~" sent by external bench at drifted rate
@@ -198,58 +161,8 @@ def test_spi_master_and_target() -> None:
     # Bus pins: P0=SCLK, P1=MOSI, P2=MISO, P3=CS#
     spi_period = 20  # 2.5 MHz SCLK @ 50 MHz
 
-    master_prog = [
-        (OP_PIN_SET, 0b1000, 0b1000, 0b1000),  # CS# = 1 (idle)
-        (OP_CFG_WC, 0, "data_pin", 1),         # MOSI
-        (OP_CFG_WC, 0, "rx_pin", 2),           # MISO
-        (OP_CFG_WC, 0, "clk_pin", 0),          # SCLK
-        (OP_CFG_WC, 0, "clk_idle", 0),         # Mode 0 (CPOL=0)
-        (OP_CFG_WC, 0, "drive_when_idle", True),
-        (OP_CFG_WC, 0, "idle_out", 0),
-        (OP_CFG_WC, 0, "mode", WC_DUPLEX),
-        (OP_CFG_WC, 0, "bit_order", 1),        # MSB first
-        (OP_CFG_WC, 0, "period", spi_period),
-        (OP_CFG_WC, 0, "t_split0", spi_period // 2),
-        (OP_CFG_WC, 0, "t_split1", spi_period // 2),
-        (OP_CFG_WC, 0, "sample_offset", spi_period // 2 + 4),  # allow pad roundtrip
-        (OP_CFG_WC, 0, "frame_len", 8),
-        (OP_SLEEP, 40),                        # wait for target to arm
-        (OP_PIN_SET, 0b1000, 0b0000, 0b1000),  # CS# = 0
-        (OP_SLEEP, 10),
-        (OP_LDI, "R0", 3),
-        "txrx:",
-        (OP_WC_LOAD, 0, "FIFO0"),
-        (OP_START_WC, 0b0001),
-        (OP_WAIT_EV, EV_WC0_DONE, 2000, "@end"),
-        (OP_WC_READ, 0, "FIFO1", "payload"),
-        (OP_SLEEP, 12),
-        (OP_DJNZ, "R0", "@txrx"),
-        (OP_PIN_SET, 0b1000, 0b1000, 0b1000),  # CS# = 1
-        "end:",
-        (OP_HALT,),
-    ]
-
-    target_prog = [
-        (OP_CFG_WC, 0, "data_pin", 2),         # MISO out
-        (OP_CFG_WC, 0, "rx_pin", 1),           # MOSI in
-        (OP_CFG_WC, 0, "clk_pin", 0),          # SCLK in
-        (OP_CFG_WC, 0, "clk_src", CLK_EXT_RISING),
-        (OP_CFG_WC, 0, "mode", WC_DUPLEX),
-        (OP_CFG_WC, 0, "bit_order", 1),        # MSB first
-        (OP_CFG_WC, 0, "frame_len", 8),
-        (OP_LDI, "R0", 3),
-        "wait_cs:",
-        (OP_PIN_GET, "R1", 3),
-        (OP_JMP, "NZ", "@wait_cs"),
-        "tloop:",
-        (OP_WC_LOAD, 0, "FIFO0"),
-        (OP_START_WC, 0b0001),
-        (OP_WAIT_EV, EV_WC0_DONE, 5000, "@tend"),
-        (OP_WC_READ, 0, "FIFO1", "payload"),
-        (OP_DJNZ, "R0", "@tloop"),
-        "tend:",
-        (OP_HALT,),
-    ]
+    master_prog = spi_example.controller_program(spi_period, n_bytes=3)
+    target_prog = spi_example.target_program(n_bytes=3)
 
     master.fsm.load_program(master_prog)
     target.fsm.load_program(target_prog)
@@ -284,54 +197,7 @@ def test_i2c_master_with_clock_stretching() -> None:
     i2c_period = 120  # ~416 kHz Fast-mode @ 50 MHz
 
     # Program: START -> send Addr (0xA0) -> read ACK -> send Data (0x5C) -> read ACK -> STOP
-    prog = [
-        # Configure WC0 for I2C open-drain byte TX with native clock stretching!
-        (OP_CFG_WC, 0, "data_pin", 1),        # SDA
-        (OP_CFG_WC, 0, "rx_pin", 1),
-        (OP_CFG_WC, 0, "clk_pin", 0),         # SCL
-        (OP_CFG_WC, 0, "open_drain", True),
-        (OP_CFG_WC, 0, "clk_open_drain", True),
-        (OP_CFG_WC, 0, "clk_idle", 0),        # SCL low first half, released high second half
-        (OP_CFG_WC, 0, "clk_src", CLK_INTERNAL_STRETCH),
-        (OP_CFG_WC, 0, "bit_order", 1),       # MSB first
-        (OP_CFG_WC, 0, "period", i2c_period),
-        (OP_CFG_WC, 0, "t_split0", i2c_period // 2),
-        (OP_CFG_WC, 0, "t_split1", i2c_period // 2),
-        (OP_CFG_WC, 0, "sample_offset", (i2c_period * 3) // 4),
-        # Release bus idle (SCL=Z, SDA=Z -> both pulled high)
-        (OP_PIN_SET, 0b11, 0b00, 0b00),
-        (OP_SLEEP, 20),
-        # START: pull SDA low while SCL is high, then pull SCL low
-        (OP_PIN_SET, 0b11, 0b00, 0b10),  # SDA=0, SCL=Z(1)
-        (OP_SLEEP, 40),
-        (OP_PIN_SET, 0b11, 0b00, 0b11),  # SDA=0, SCL=0
-        (OP_SLEEP, 20),
-        # Release FSM override so WC0 owns open-drain pins cleanly (keep SCL low during handoff)
-        (OP_LDI, "R0", 2),               # 2 bytes: addr + payload
-        "byte_loop:",
-        (OP_PIN_SET, 0b11, 0b00, 0b01),  # Hold SCL low as safe fallback between WC bursts
-        (OP_CFG_WC, 0, "mode", WC_TX),
-        (OP_CFG_WC, 0, "frame_len", 8),
-        (OP_WC_LOAD, 0, "FIFO0"),
-        (OP_START_WC, 0b0001),
-        (OP_WAIT_EV, EV_WC0_DONE, 10000, "@stop"),
-        # 9th clock: read ACK bit via WC0 RX (1 bit, still with clock stretching!)
-        (OP_CFG_WC, 0, "mode", WC_RX),
-        (OP_CFG_WC, 0, "frame_len", 1),
-        (OP_START_WC, 0b0001),
-        (OP_WAIT_EV, EV_WC0_DONE, 10000, "@stop"),
-        (OP_WC_READ, 0, "FIFO2", "payload"),  # Push ACK bit (0=ACK, 1=NACK)
-        (OP_DJNZ, "R0", "@byte_loop"),
-        "stop:",
-        # STOP: SDA=0, SCL=0 -> release SCL=1 -> release SDA=1
-        (OP_PIN_SET, 0b11, 0b00, 0b11),
-        (OP_SLEEP, 30),
-        (OP_PIN_SET, 0b11, 0b00, 0b10),  # SCL=Z(1), SDA=0
-        (OP_SLEEP, 40),
-        (OP_PIN_SET, 0b11, 0b00, 0b00),  # SCL=Z(1), SDA=Z(1)
-        (OP_SLEEP, 10),                  # Let registered STOP edge settle on pads
-        (OP_HALT,),
-    ]
+    prog = i2c_example.write_program(i2c_period, n_bytes=2)
     chip.fsm.load_program(prog)
     chip.host_tx_fifo.extend([0xA0, 0x5C])
 
@@ -404,10 +270,10 @@ def test_i2c_master_with_clock_stretching() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Test 4: Unforeseen Protocols with ZERO HW Changes (WS2812 + 10BASE-T Manchester)
+# Test 4: Unforeseen Protocols with ZERO HW Changes (WS2812 + Manchester)
 # ---------------------------------------------------------------------------
 def test_ws2812_and_manchester_crc32() -> None:
-    print("[TEST 4] Unforeseen protocols (WS2812 PWM + 10BASE-T Manchester + CRC-32)...")
+    print("[TEST 4] Unforeseen protocols (WS2812 PWM + 8.33 Mbps Manchester + CRC-32)...")
     # 4A: WS2812 @ 50 MHz (1 tick = 20 ns):
     #   bit 0: 400 ns high (20 ticks) + 860 ns low (43 ticks) = 63 ticks
     #   bit 1: 800 ns high (40 ticks) + 460 ns low (23 ticks) = 63 ticks
@@ -462,8 +328,8 @@ def test_ws2812_and_manchester_crc32() -> None:
         decoded_rgb = (decoded_rgb << 1) | (1 if w == 40 else 0)
     assert decoded_rgb == rgb, f"WS2812 decode {hex(decoded_rgb)} != {hex(rgb)}"
 
-    # 4B: 10BASE-T Manchester TX (10 Mbps @ 50 MHz? At 60 MHz -> 6 ticks/bit; at 50 MHz -> 6 ticks/bit = 8.33 Mbps,
-    # or 60 MHz exact 10 Mbps: period=6, t_split=3, LUT_MANCHESTER_8023) + CRC-32 check against zlib.crc32!
+    # 4B: Manchester TX at 6 cycles/bit = 8.33 Mbps at 50 MHz (exact 10 Mbps would need a 60 MHz clock)
+    # + IEEE 802.3 CRC-32 checked against zlib.crc32
     chip2 = ProtocolChip()
     bench2 = BusBench(pull_levels=0)
     chip2.reset(pull_levels=0)

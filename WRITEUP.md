@@ -11,12 +11,12 @@
 
 **Camaleón** is a 50 MHz, single-clock synchronous protocol emulator ASIC designed for the **Jane Street Protocol Emulator ASIC Competition** on Tiny Tapeout (`ttihp27a`, IHP 130 nm CMOS5L, `8×4` tiles). Rather than implementing hardwired UART, SPI, and I²C blocks or forcing a slow software CPU to bit-bang pins, Camaleón combines:
 
-1. **Four parallel Spatial Wire Cells (`WC0–WC3`)** driven by dual-split pulse-width timers (`T_SPLIT0`, `T_SPLIT1`), a 16-bit `LUT4` line coder, open-drain wait-for-release clock stretching, hardware **Manchester IEEE 802.3 RX with mid-bit CDR** and **USB Low-Speed NRZI RX**, and **zero-dead-cycle double-buffered packet streaming (`tx_shadow`)**.
+1. **Four parallel Spatial Wire Cells (`WC0–WC3`)** driven by dual-split pulse-width timers (`T_SPLIT0`, `T_SPLIT1`), a 16-bit `LUT4` line coder, open-drain wait-for-release clock stretching, hardware **Manchester IEEE 802.3 RX with mid-bit CDR** and **USB Low-Speed NRZI RX**, programmable **bit stuffing** for USB, CAN and HDLC-style framing, and **zero-dead-cycle double-buffered packet streaming (`tx_shadow`)**.
 2. **A pure-hardware In-Situ Protocol Inference Engine (`LEARN`)** that observes an unknown serial wire without dividers or multipliers, infers bit period ($T_{\min}$), idle polarity, frame length, static header/framing masks, and secondary-pin response latency, and self-configures a Wire Cell in a single clock cycle (`OP_APPLY_LEARN`).
 3. **An autonomous hardware reflex transponder (`UNIT_REFLEX`, `WC0 → WC1`)** that triggers deterministic hardware-timed replies with payload forwarding completely decoupled from Micro-FSM SRAM, CRC, or FIFO stalls.
 4. **A 32-bit binary Micro-FSM orchestrator** executing from one hardened **IHP `RM_IHPSG13_1P_512x32_c2_bm_bist` 16-kbit SRAM** macro alongside a programmable 1-to-32-bit **MSB-aligned nibble-serial CRC engine** and four Host-SPI-accessible FIFOs.
 
-The affine reply unit learns stateless byte transformations from observed frame pairs and abstains on uncovered requests. The verification suite includes 11 baseline Python scenarios, an affine model check, 25 full-chip RTL tests, two boundary benches, four tests using three third-party protocol libraries and 18 mutations of the Python model. For direct REFLEX requests, the measured WC0-event-to-WC1-output delay in the internal-clock tests was the programmed delay plus two cycles. The separate affine path delivered all 494 held-out replies across two transformations at the programmed 11-cycle deadline from acceptance. Generic synthesis with Yosys 0.71 produced 3,506 flip-flops and one black-box SRAM after flattening.
+The affine reply unit learns stateless byte transformations from observed frame pairs and abstains on uncovered requests. The verification suite includes 11 baseline Python scenarios, an affine model check, a bit-stuffing check, 26 full-chip RTL tests, two boundary benches, four tests using three third-party protocol libraries and 18 mutations of the Python model. For direct REFLEX requests, the measured WC0-event-to-WC1-output delay in the internal-clock tests was the programmed delay plus two cycles. The separate affine path delivered all 494 held-out replies across two transformations at the programmed 11-cycle deadline from acceptance. Generic synthesis with Yosys 0.71 produced 3,546 flip-flops and one black-box SRAM after flattening.
 
 ---
 
@@ -69,7 +69,7 @@ where $T_{\text{split}}(0) = \text{t\_split0}$ and $T_{\text{split}}(1) = \text{
 | Encoding / Protocol | `LUT4` | `t_split0 / t_split1` | Notes |
 | :--- | :---: | :---: | :--- |
 | NRZ (UART, SPI, I²C) | `0xFF00` | $T/2,\; T/2$ | Open-drain + `CLK_INTERNAL_STRETCH` for I²C |
-| IEEE 802.3 Manchester (10BASE-T) | `0xCC33` | $T/2,\; T/2$ | Bit `1`: `0→1`, Bit `0`: `1→0`; hardware RX + mid-bit CDR |
+| Manchester, IEEE 802.3 polarity | `0xCC33` | $T/2,\; T/2$ | Bit `1`: `0→1`, Bit `0`: `1→0`; hardware RX + mid-bit CDR. TX verified at 6 cycles/bit (8.33 Mbps at 50 MHz) with CRC-32 |
 | USB Low-Speed NRZI | `0xF00F` | $T/2,\; T/2$ | Bit `0` toggles line, Bit `1` holds; hardware RX (`rx_enc=2`) |
 | WS2812 Asymmetric PWM | `0x3333` | $20,\; 40$ ($T=62$) | Exact 400 ns / 800 ns high pulses @ 50 MHz |
 | Dallas 1-Wire Open-Drain | `0xCCCC` | $T_{\text{long}},\; T_{\text{short}}$ | Push-pull-free open-drain write & pulse-width RX |
@@ -85,6 +85,12 @@ which stalls back-to-back `OP_WC_LOAD` instructions in `iscpe_micro_fsm.v` witho
 **Hardware Manchester RX + Mid-Bit CDR & NRZI RX (`rx_enc[1:0]`):**
 - `rx_enc = 1` (Manchester): samples the first half-bit at $t = \lfloor T_{\text{split0}}/2 \rfloor$ (`first_half_rx`), flags any missing mid-bit transition (`first_half_rx == rx_in`) into `mismatch_cnt`, and re-centers the bit timer to $T_{\text{split0}} + 1$ whenever a mid-bit edge arrives within $\pm 1$ tick of $T_{\text{split0}}$ (`cdr_hit`).
 - `rx_enc = 2` (NRZI): decodes $b_k = \mathbb{1}[\text{rx\_in} = b_{\text{prev}}]$ and preserves `prev_bit <= rx_in` across bit boundaries.
+
+**Bit Stuffing (CSR `stuff`, 30):** Many protocols insert an extra bit after a run of identical bits so that the receiver keeps seeing edges. USB inserts a 0 after six 1s, CAN inserts the opposite bit after five equal bits, and HDLC inserts a 0 after five 1s. A fixed table of line codes cannot express this, because the inserted bit depends on the history of the data. Each wire cell therefore counts the current run at the end of every data bit. `stuff[2:0]` sets the run length $N$ (0 disables stuffing) and `stuff[3]` chooses between counting ones (USB, HDLC) and counting equal bits (CAN). When the run reaches $N$, the next bit slot carries the stuff bit and the data index does not advance:
+
+$$s = \begin{cases} 0 & \text{ones mode} \\ \lnot b_{\text{run}} & \text{equal-bits mode} \end{cases}$$
+
+The transmitter sends $s$ through the same `LUT4`, so stuffing happens before NRZI or Manchester coding, as USB requires. The receiver samples the slot, checks that it carries $s$, counts a mismatch into `mismatch_cnt` otherwise, and does not store it. A stuff bit triggered by the last data bit is still sent before the frame ends. The run counter survives a `tx_shadow` reload, so a packet longer than 32 bits is stuffed as one stream; `START_WC` resets it. The cost is 10 flip-flops per cell (run counter, run value, slot flag, last received bit, and the 4-bit CSR).
 
 ### 2. Divider-Free, Multiplier-Free Hardware `LEARN` Engine (`src/iscpe_learn.v`)
 
@@ -145,18 +151,18 @@ Yosys 0.71, with the 512×32 SRAM treated as a black box, gives the following hi
 
 | Subsystem | Flip-flops |
 | :--- | ---: |
-| WC0 and WC1 | 766 |
-| WC2 and WC3 | 510 |
+| WC0 and WC1 | 786 |
+| WC2 and WC3 | 530 |
 | LEARN | 316 |
 | Micro-FSM | 354 |
 | CRC | 175 |
 | REFLEX and sticky status | 71 |
 | Host SPI, four FIFOs and pad registers | 1,112 |
 | Affine reducer and controller | 215 |
-| **Hierarchical total** | **3,519** |
-| **Flattened total** | **3,506** |
+| **Hierarchical total** | **3,559** |
+| **Flattened total** | **3,546** |
 
-With the affine unit enabled in both builds, sharing registers and narrowing the receive paths reduced the flattened count from 3,810 to 3,506 flip-flops (−304, 8.0%) and from 30,088 to 29,405 generic combinational primitives (−683, 2.3%). The micro-FSM issues one destination write per instruction and shares its registered data across destinations (−144 bits). SPI uses the completed receive accumulator directly (−88). WC2 and WC3 zero-extend 16-bit results at the read port (−64). The affine reducer reuses its final byte during the valid cycle (−8). Adding autonomous discovery to that compact baseline kept the same 3,506 flip-flops and changed the generic primitive count from 29,405 to 29,395 (+29 multiplexers, +2 OR, +1 NOT, −42 AND). The 207-word program fits the existing 512-word SRAM. Shared buses can increase fanout. These generic counts do not measure routed area or timing.
+With the affine unit enabled in both builds, sharing registers and narrowing the receive paths reduced the flattened count from 3,810 to 3,506 flip-flops (−304, 8.0%) and from 30,088 to 29,405 generic combinational primitives (−683, 2.3%). The micro-FSM issues one destination write per instruction and shares its registered data across destinations (−144 bits). SPI uses the completed receive accumulator directly (−88). WC2 and WC3 zero-extend 16-bit results at the read port (−64). The affine reducer reuses its final byte during the valid cycle (−8). Adding autonomous discovery to that compact baseline kept the same 3,506 flip-flops and changed the generic primitive count from 29,405 to 29,395 (+29 multiplexers, +2 OR, +1 NOT, −42 AND). The 207-word program fits the existing 512-word SRAM. Bit stuffing then added 40 flip-flops (3,506 to 3,546, +1.1%) and 493 generic cells (+1.5%). Shared buses can increase fanout. These generic counts do not measure routed area or timing.
 
 ```sh
 yosys -p 'read_verilog src/*.v; synth -top tt_um_lurayd_camaleon -noabc; stat'
@@ -172,7 +178,8 @@ Camaleón is verified by four CI verification layers (`.github/workflows/test.ya
 | Verification Layer | Suite | Scope | Result |
 | :--- | :--- | :--- | :---: |
 | **1. Golden Model** | [`tests/test_scenarios.py`](tests/test_scenarios.py) | UART (±2% drift), SPI Master↔Target, I²C + 250-cyc stretch, WS2812, Manchester + CRC-32, LEARN→MIMIC→FUZZ, Blind UART Auto-Learn, 1-Wire + 3-FF Maj, Host SPI boot, Gapless `tx_shadow` Manchester/NRZI, REFLEX arbitration, RX overrun, reset and SPI bursts | **11 / 11 PASS** |
-| **2. RTL Simulation** | [`test/test.py`](test/test.py) | Full-chip `tt_um_lurayd_camaleon` Verilog-2005 + IHP SRAM behavioral model via `cocotb` / Icarus | **25 / 25 PASS** |
+| **2. RTL Simulation** | [`test/test.py`](test/test.py) | Full-chip `tt_um_lurayd_camaleon` Verilog-2005 + IHP SRAM behavioral model via `cocotb` / Icarus | **26 / 26 PASS** |
+| **Bit stuffing** | [`tests/test_bit_stuffing.py`](tests/test_bit_stuffing.py) + RTL test 26 | USB-style NRZI stuffing across chained frames, CAN-style equal-bit stuffing including a stuff bit after the last data bit, and detection of a missing stuff bit. Every line sample is compared with an independent reference stuffer, in the model and on the RTL pads | **4 / 4 cases** |
 | **3. Third-Party Oracles** | [`test/oracle/test_oracles.py`](test/oracle/test_oracles.py) | Unmodified `cocotbext-uart` (`UartSource`/`UartSink`), `cocotbext-spi` (`SpiSlaveBase`), `cocotbext-i2c` (`I2cMemory` 0x50 EEPROM) wired directly to physical DUT pads | **4 / 4 PASS** |
 | **4. Mutation Testing** | [`tests/test_mutants.py`](tests/test_mutants.py) | 18 targeted Python model mutations across WC, LEARN, CRC, REFLEX, SPI, and top-level loopback | **18 / 18 (100.0%) KILLED** |
 
@@ -206,6 +213,7 @@ Tests 10–17 cover FIFO reservations, duplex reload, collisions around a reply 
 | Deterministic Turnaround Jitter | Fixed | High (ISR) | Low | **0 cycles observed on accepted replies** |
 | Autonomous line-code discovery | Implementation dependent | Software | Implementation dependent | **NRZ, Manchester and low-pulse PWM with a fixed byte envelope** |
 | In-Line Fuzzing / Fault Injection | No | Software | Rare | **Yes (Hardware bit-flip + timing delta)** |
+| Bit stuffing (USB, CAN, HDLC) | Per protocol | Software, costly at speed | Implementation dependent | **Yes (run length 1–7, ones or equal bits, TX insert + RX check)** |
 
 ### Quantitative Comparison vs. Conventional 256×8 Table Baseline
 
@@ -217,7 +225,7 @@ To evaluate the hardware and sample-efficiency trade-off against a conventional 
 | **Core combinational primitives** | **433** (581 total cells) | 4,239 (6,563 total cells) | **9.8× fewer** (−89.8%) |
 | **Controller flip-flops** (same interface) | **215** | 2,391 | **11.1× fewer** (−91.0%) |
 | **Controller combinational primitives** | **1,201** (1,417 total cells) | 5,004 (7,396 total cells) | **4.17× fewer** (−76.0%) |
-| **Full-chip FF impact** | **3,506 FFs** | 5,682 FFs (+2,176 net) | **+62.1% total chip FFs** (single 1P SRAM already executes the 207-word Micro-FSM) |
+| **Full-chip FF impact** | **3,546 FFs** | 5,722 FFs (+2,176 net) | **+61.4% total chip FFs** (single 1P SRAM already executes the 207-word Micro-FSM) |
 | **Scaling in payload width $N$** | $O(N^2)$ FFs · $N+1$ examples | $O(N \cdot 2^N)$ bits · $2^N$ examples | Quadratic vs. exponential |
 | **Minimum pad reply deadline** | 11 cycles (220 ns @ 50 MHz) | **3 cycles** (60 ns @ 50 MHz) | Table is 8 cycles faster below 11 cycles; identical for gaps $\ge 11$ cycles |
 | **Coverage after $k = 9$ pairs (`CRC8-Affine`)** | **256 / 256 (100%)** | 9 / 256 (3.5%) | **96.5% fewer training examples** |
@@ -236,11 +244,29 @@ The reproducible campaign in [`tests/benchmark_comparison.py`](tests/benchmark_c
 - **EMI / line glitches (1–3 cycles injected on `P8` at `q = 10`):** Glitches of 1–2 cycles during `LEARN` are absorbed by the 3-FF hysteresis filter with `20/20` correct replies across NRZ, Manchester, and PWM (a 3-cycle glitch in NRZ `LEARN` fails consensus and halts silently with `wrong = 0`). Glitches of 1–3 cycles during `train` and `query` still yield `20/20` correct replies; glitches hitting the sampled probe slot in Manchester and PWM are caught by structural checks and rejected silently (`wrong = 0`).
 - **Adversarial & ambiguous traffic:** Harmonic aliasing (`0x66` locking `t_min = 16` at true `q = 8`, as well as `0xAA` and `0x55`) halts cleanly with `replies = 0`. Under 2-pair autonomous `AFF_CHECK`, both the degree-2 quadratic and nonlinear S-Box maps are poisoned and blocked (`silent = 20, wrong = 0`), while the degree-3 cubic perturbation escapes 2-pair validation (`17/20` correct, `3/20` wrong), matching the theoretical scope bound in Section II.5.
 
-**Honest Scope Limits:** Camaleón targets digital single-ended serial protocols up to ~12.5 Mbps (with 50 MHz system clock, `>= 4` ticks/bit for clean internal sampling) and frame payloads up to 32 bits per Wire Cell burst (chained seamlessly via `tx_shadow`). It does **not** include analog differential transceivers (USB D+/D- analog PHY, CAN transceivers, LVDS SERDES), multi-megabyte packet buffers, or clock-data recovery for multi-hundred-MHz links.
+**Honest Scope Limits:** Camaleón targets digital single-ended serial protocols up to ~12.5 Mbps (50 MHz system clock, at least 4 cycles per bit for clean internal sampling) and frame payloads up to 32 bits per Wire Cell burst, chained without gaps through `tx_shadow`. It does **not** include analog differential transceivers (USB D+/D- analog PHY, CAN transceivers, LVDS SERDES), multi-megabyte packet buffers, or clock-data recovery for multi-hundred-MHz links.
+
+**10BASE-T.** The Manchester encoder and the IEEE 802.3 CRC-32 are in place, but full-rate 10BASE-T is not. At 50 MHz, 10 Mbps Manchester needs 2.5-cycle half-bits, which the integer `t_split` timers cannot produce. The tested transmitter runs at 6 cycles per bit (8.33 Mbps). Exact 10 Mbps would need a 60 MHz clock, at which timing has not been closed. Link pulses and the differential line driver are not implemented, and hardware Manchester receive with clock recovery has been tested at 12 to 20 cycles per bit.
+
+**USB and CAN.** Bit stuffing, NRZI and CRC cover the bit level of both. A complete USB low-speed device would also need the SYNC/PID/EOP packet layer in firmware and a complementary D-/D+ pair with the SE0 end-of-packet state, which has not been demonstrated. CAN arbitration needs a transmitter that stops at the first bit where the bus differs from what it sent; the cells count such differences but do not stop on them, and CAN needs an external transceiver.
 
 ---
 
-## VI. References
+## VI. Use of AI Tools
+
+AI coding agents were used throughout the project: OpenAI Codex, Google Antigravity and Anthropic Claude Code. The author defined the architecture (wire cells, LEARN, the micro-FSM ISA and the affine reply unit), chose what to build and test, and reviewed the results. The agents drafted and refactored RTL, the Python model, tests and documentation. They also ran simulations and synthesis, and diagnosed failed LibreLane runs from the CI logs. For example, they traced a detailed-routing failure to excessive hold-repair margins.
+
+AI-written RTL checked only by AI-written tests can share the same misunderstanding. The verification plan was built to catch that:
+
+- **Independent oracles.** The UART, SPI and I²C tests drive the pads with unmodified third-party `cocotbext` libraries, not with models written for this project.
+- **Two implementations.** The Python model and the Verilog RTL are written separately, and the cocotb tests compare the RTL against waveform checkers rather than against the model's internal state.
+- **Mutation testing.** Deliberate faults in the model must make at least one test fail (18 of 18 do), so a test that passes trivially is exposed.
+- **Formal and equivalence checks.** Yosys SAT and equivalence proofs (Section IV) do not depend on any test author.
+- **Reported limits.** The numbers in this document come from the CI suites and the scripts referenced next to them, including the limits and failures reported in Sections II and V.
+
+---
+
+## VII. References
 
 1. L. Gonzalez, *Arquitectura y Aportes Digitales — Procesador de Correlación de Speckle Óptico (`T_LUIS`, X-FAB XT018)*, Thesis Technical Report.
 2. L. Gonzalez, *ISCPE-10 (`tt_um_lurayd_iscpe`)*, Tiny Tapeout Sky130 `ttsky26d` `1×1` Tapeout (`LURAYD/DETECTOR`).

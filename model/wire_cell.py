@@ -11,6 +11,7 @@ Supports:
 - Dual-split waveform generator (T_SPLIT0, T_SPLIT1) + 16-bit LUT4 line coder
 - Open-drain pin control + generic wait-for-release clock stretching (CLK_SRC=3)
 - External clock edge triggering (CLK_SRC=1 rising / CLK_SRC=2 falling) for SPI/PS2 targets
+- Bit stuffing (CSR stuff): after N counted bits TX inserts, and RX removes and checks, a complement bit
 """
 
 from dataclasses import dataclass
@@ -88,6 +89,8 @@ class WireCell:
     rx_pwm_mode: bool = False
     rx_pwm_inv: bool = False
     rx_enc: int = RX_ENC_NRZ
+    stuff_len: int = 0      # 0 = off, else run length N (1..7) that triggers a stuff bit
+    stuff_ones: int = 0     # 1 = count consecutive ones (USB, HDLC), 0 = consecutive equal bits (CAN)
 
     # Runtime datapath registers
     active: bool = False
@@ -117,6 +120,11 @@ class WireCell:
     resynced_this_bit: bool = False
     in_pulse: bool = False
     stretch_wait_cnt: int = 0
+    run_cnt: int = 0        # length of the current counted run
+    run_bit: int = 0        # value of the current run (equal-bits mode)
+    stuff_slot: bool = False  # current bit slot carries a stuff bit
+    slot_rx_bit: int = 0    # last decoded RX bit, counted at the end of the slot
+    last_tx_bit: int = 0    # logical TX bit of the current slot
 
     # Combinational drive outputs for current cycle
     out_data: int = 1
@@ -177,6 +185,8 @@ class WireCell:
         self.rx_pwm_mode = False
         self.rx_pwm_inv = False
         self.rx_enc = RX_ENC_NRZ
+        self.stuff_len = 0
+        self.stuff_ones = 0
         self.tx_data = 0
         self.tx_shadow = 0
         self.tx_shadow_valid = False
@@ -197,6 +207,7 @@ class WireCell:
         self.resynced_this_bit = False
         self.in_pulse = False
         self.stretch_wait_cnt = 0
+        self._clear_stuff_state()
         self.ev_done = False
         self.ev_match = False
         self.ev_err = False
@@ -267,6 +278,7 @@ class WireCell:
         self.prev_rx_in = pin_in & 1
         self.prev_clk_in = clk_in & 1
         self.prev_bit = self.idle_out & 1
+        self._clear_stuff_state()
         self.ev_done = False
         self.ev_match = False
         self.ev_err = False
@@ -285,7 +297,20 @@ class WireCell:
         self.tx_shadow_valid = False
         self._drive_idle()
 
+    def _clear_stuff_state(self) -> None:
+        self.run_cnt = 0
+        self.run_bit = 0
+        self.stuff_slot = False
+        self.slot_rx_bit = 0
+        self.last_tx_bit = 0
+
+    def _stuff_val(self) -> int:
+        return 0 if self.stuff_ones else (self.run_bit ^ 1)
+
     def _current_tx_bit(self) -> Tuple[int, int]:
+        if self.stuff_slot:
+            self.last_tx_bit = self._stuff_val()
+            return self.last_tx_bit, self.period
         if self.bit_order == 0:
             logical_idx = self.bit_idx
         else:
@@ -305,6 +330,7 @@ class WireCell:
                 raw_bit ^= 1
             eff_period = min(0xFFFF, max(2, self.period + self.fuzz_delta))
 
+        self.last_tx_bit = raw_bit & 1
         return raw_bit & 1, eff_period
 
     def _eval_lut(self, raw_bit: int, phase: int) -> int:
@@ -360,6 +386,12 @@ class WireCell:
 
     def _record_rx_bit(self, sample: int, extra_err: bool = False) -> None:
         sample &= 1
+        self.slot_rx_bit = sample
+        if self.stuff_slot:
+            # Stuff bits are not data: only check that the line carried the complement.
+            if extra_err or sample != self._stuff_val():
+                self.mismatch_cnt = min(63, self.mismatch_cnt + 1)
+            return
         if self.bit_order == 0:
             logical_idx = self.bit_idx
         else:
@@ -385,6 +417,30 @@ class WireCell:
                     self.rx_payload = ((self.rx_payload << 1) | sample) & self.data_mask
 
     def _advance_bit_index(self, last_line_val: int) -> None:
+        if self.stuff_len:
+            if self.stuff_slot:
+                # The stuff bit starts the next run (equal-bits) or breaks the run of ones.
+                self.stuff_slot = False
+                self.run_bit = self._stuff_val()
+                self.run_cnt = 0 if self.stuff_ones else 1
+                if not (self.mode in (WC_RX, WC_RX_MATCH) and self.rx_enc == RX_ENC_NRZI):
+                    self.prev_bit = last_line_val & 1
+                self.timer = 0
+                self.sampled_this_bit = False
+                self.resynced_this_bit = False
+                self.stretch_wait_cnt = 0
+                if self.bit_idx >= self.frame_len:
+                    self._finish_frame()
+                return
+            bit = self.slot_rx_bit if self.mode in (WC_RX, WC_RX_MATCH) else self.last_tx_bit
+            same = bit if self.stuff_ones else (bit == self.run_bit)
+            cnt = (self.run_cnt + 1) & 7 if same else (0 if self.stuff_ones else 1)
+            self.run_bit = bit
+            self.run_cnt = cnt
+            trig = cnt == self.stuff_len
+            self.stuff_slot = trig
+        else:
+            trig = False
         if self.mode == WC_TX_MIMIC:
             logical_idx = self.bit_idx if self.bit_order == 0 else (self.frame_len - 1) - self.bit_idx
             if not ((self.static_mask >> logical_idx) & 1):
@@ -396,7 +452,7 @@ class WireCell:
         self.sampled_this_bit = False
         self.resynced_this_bit = False
         self.stretch_wait_cnt = 0
-        if self.bit_idx >= self.frame_len:
+        if self.bit_idx >= self.frame_len and not trig:
             self._finish_frame()
 
     def step(self, pins_in_sync: int) -> Dict[int, Tuple[int, int]]:

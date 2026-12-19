@@ -323,4 +323,5 @@ class LearnUnit:
         wc.err_tol = 0
         wc.rx_pwm_mode = False
         wc.rx_enc = 0
+        wc.stuff_len = 0
         wc.reset()

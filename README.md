@@ -3,6 +3,34 @@
 **Target:** Jane Street Protocol Emulator ASIC Competition — Tiny Tapeout `ttihp27a` (`ihp-sg13cmos5l`, `8×4` tiles, `tt_um_lurayd_camaleon`, 50 MHz).  
 **Technical Paper / Competition Writeup:** [`WRITEUP.md`](WRITEUP.md)
 
+## In one minute
+
+Camaleón implements serial protocols in firmware. A 32-bit micro-FSM runs from a 512×32 SRAM loaded over SPI and controls four **wire cells**. Each cell is a small waveform engine. A 16-entry lookup table selects the line code, two split timers place the edge inside each bit, and a mask marks the fixed start, stop or sync bits. The cells produce and sample waveforms with cycle-exact timing while the FSM handles transactions, chip selects, ACKs and CRC.
+
+Because the line code, bit timing and framing are registers rather than fixed logic, a new protocol is a new program. The same unchanged hardware runs all of these. Each is checked pin by pin in the cycle-accurate Python model, and all except 1-Wire and the SPI target role are also checked in the Verilog RTL with cocotb:
+
+| Protocol | What is demonstrated |
+| --- | --- |
+| UART 8N1 | TX and RX at the same time, 115200 baud, ±2 % baud error |
+| SPI mode 0 | Controller and target (external clock), two chips wired together, plus a third-party `cocotbext-spi` oracle |
+| I²C | Open-drain START/STOP, ACK readback, 400 kHz class, 250-cycle clock stretching, third-party EEPROM oracle |
+| WS2812 | Exact 400 ns / 800 ns pulse widths |
+| Dallas 1-Wire | Open-drain write slots and pulse-width reception |
+| Manchester | IEEE 802.3 polarity, gapless multi-byte TX, hardware RX with mid-bit clock recovery, CRC-32 |
+| NRZI | USB low-speed line code, TX and hardware RX |
+| Bit stuffing | USB rule (0 after six 1s) across chained frames, CAN rule (complement after five equal bits), missing-stuff detection |
+
+Two features go beyond firmware-defined protocols:
+
+- **LEARN** watches an unknown line and measures the bit period, idle level, frame length and fixed bits. It can configure a wire cell from those measurements in one instruction.
+- **Learned replies** infer an affine byte mapping from observed request/response pairs and answer at a fixed cycle deadline.
+
+**Start here:**
+
+- [examples/](examples/README.md): programming guide, the assembler, and UART, SPI and I²C example programs
+- [docs/ARCHITECTURE_SPEC.md](docs/ARCHITECTURE_SPEC.md): pins, ISA and host SPI commands
+- [WRITEUP.md](WRITEUP.md): design, verification, physical design and limits
+
 ## Discover the line code and learn a reply
 
 [Autonomous firmware](model/auto_reply.py) uses one 207-word image for NRZ, Manchester and low-pulse PWM. It listens on P8, measures a recurring pulse interval, then samples two isolated requests with all four wire cells. Once the two classifications agree, it reuses the cells to learn from P8/P9 pairs. It waits for rank nine and two further matching pairs before enabling replies on P0. No host command selects the format, period or function.
@@ -14,7 +42,7 @@ from model.isa import assemble_to_words
 words = assemble_to_words(auto_reply_program())
 ```
 
-The [traffic contract](docs/ARCHITECTURE_SPEC.md#descubrimiento-autónomo) assumes isolated idle-high frames, a shared encoding and period, one LSB-first byte, and a stateless affine response. The reference output must be isolated from P0. RTL tests 24 and 25 cover detection, validation and refusal to transmit. Generic synthesis retained 3,506 flip-flops.
+The [traffic contract](docs/ARCHITECTURE_SPEC.md#autonomous-discovery) assumes isolated idle-high frames, a shared encoding and period, one LSB-first byte, and a stateless affine response. The reference output must be isolated from P0. RTL tests 24 and 25 cover detection, validation and refusal to transmit. Autonomous discovery added no flip-flops; the whole design synthesizes to 3,546.
 
 ## Learn a byte response from nine examples
 
@@ -61,15 +89,17 @@ The first response byte of Host SPI `STATUS_READ` (0x02) uses the three previous
 - `src/`: Synthesizable Verilog-2005 RTL (`project.v` + `iscpe_*.v`), `config.json`, `pdn_cfg.tcl`, and SRAM blackbox `RM_IHPSG13_1P_512x32_c2_bm_bist_bb.v`.
 - `librelane_plugin_camaleon/`: LibreLane IHP CMOS5L SRAM sign-off plugin (`ExtendPowerStripes`, `BuffersOnSramPins`, `DiodesOnSramPins`, Netgen LVS JSON escape fix).
 - `model/`: Cycle-accurate Python golden model (`isa.py`, `wire_cell.py`, `learn_unit.py`, `micro_fsm.py`, `crc_unit.py`, `host_spi.py`, `chip.py`).
-- `tests/`: `test_scenarios.py` (11/11 golden suites) and `test_mutants.py` (18/18 Python model mutants killed).
-- `test/`: `cocotb` RTL/GL testbench (`test.py`, 25/25 tests) + `test/oracle/` third-party `cocotbext` UART/SPI/I²C oracle tests (4/4 tests).
+- `examples/`: Programming guide, `build.py` (assemble to `.hex` + host load bytes), and UART / SPI / I²C example programs used by the scenario tests.
+- `tests/`: `test_scenarios.py` (11/11 golden suites) and `test_bit_stuffing.py` (USB/CAN stuffing against a reference stuffer), and `test_mutants.py` (18/18 Python model mutants killed).
+- `test/`: `cocotb` RTL/GL testbench (`test.py`, 26/26 tests) + `test/oracle/` third-party `cocotbext` UART/SPI/I²C oracle tests (4/4 tests).
 - `docs/`: `ARCHITECTURE_SPEC.md` and Tiny Tapeout `info.md`.
 - `.github/workflows/`: `gds.yaml`, `test.yaml`, and `docs.yaml` for `ttihp27a`.
 
 ## Running Verification
 ```bash
-# 1. Python golden model (11/11 scenario suites)
+# 1. Python golden model (11/11 scenario suites) and bit stuffing
 python tests/test_scenarios.py
+python tests/test_bit_stuffing.py
 
 # Affine firmware, differential core checks and deadline/reset bench
 python tests/test_affine.py
@@ -86,7 +116,7 @@ python tests/benchmark_comparison.py
 # 2. Mutation testing of the Python model (18/18 killed)
 python tests/test_mutants.py
 
-# 3. cocotb RTL verification (25/25 tests, Icarus Verilog)
+# 3. cocotb RTL verification (26/26 tests, Icarus Verilog)
 (cd test && make)
 
 # 4. Unmodified third-party cocotbext protocol oracles (UART, SPI, I2C — 4/4 tests)
