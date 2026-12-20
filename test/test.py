@@ -10,6 +10,9 @@ import sys
 import zlib
 from typing import List
 
+# GATES=yes runs the tests on the gate-level netlist (see the Makefile).
+GL = os.environ.get("GATES") == "yes"
+
 import cocotb
 from cocotb.clock import Clock
 from cocotb.triggers import RisingEdge
@@ -195,7 +198,7 @@ class DutHarness:
         await self.spi_xfer([CMD_CTRL_WRITE, 0x05])  # fsm_run=1, irq_en=1
 
     def halted(self) -> bool:
-        return bool(int(self.dut.user_project.fsm_halted.value))
+        return bool(int(self.dut.probe_halted.value))
 
     def irq(self) -> int:
         return (int(self.dut.uo_out.value) >> 1) & 1
@@ -675,6 +678,7 @@ async def test_7_majority_noise_and_link_score_rtl(dut):
             break
 
     if not h.halted():
+        assert not GL, "Not halted (gate level: internal state is not visible)"
         fsm = dut.user_project.u_fsm
         wc0 = dut.user_project.gen_wc[0].u_wc
         raise AssertionError(
@@ -1001,14 +1005,14 @@ async def _reflex_trace(dut, prog, fifo=False):
     done, drive, pops = [], [], []
     for t in range(140):
         await h.step()
-        if int(dut.user_project.wc_ev_done.value) & 1:
+        if int(dut.probe_ev_done0.value):
             done.append(t)
             # The second request has a different payload after the input synchronizer.
             h.ext_oe = 1 << 8
             h.ext_out = 0
         if int(dut.uio_oe.value) & 1:
             drive.append((t, int(dut.uio_out.value) & 1))
-        if int(dut.user_project.fifo0_pop_fsm.value):
+        if int(dut.probe_pop0.value):
             pops.append(t)
     assert h.halted(), "WC1 was never released"
     status = (await h.spi_xfer([CMD_STATUS_READ, 0, 0]))[1]
@@ -1185,7 +1189,7 @@ async def _aff_transfer(h, x, y=None, expected=None, delay=11, offset=96, stop=1
         b = ans[t - offset] if offset <= t < offset + 80 else 1
         h.ext_out = (a << 8) | (b << 9)
         await h.step()
-        if int(h.dut.user_project.wc_ev_match.value) & 1:
+        if int(h.dut.probe_ev_match0.value):
             events.append(t)
         if int(h.dut.uio_oe.value) & 1:
             drive.append((t, int(h.dut.uio_out.value) & 1))
@@ -1297,7 +1301,7 @@ async def test_22_affine_recoding(dut):
 
 @cocotb.test()
 async def test_23_shared_writeback(dut):
-    """Alternate SPI and FSM destinations, then exercise both narrow RX paths."""
+    """Check WC0 writeback on P0 alongside both narrow RX paths."""
     cocotb.start_soon(Clock(dut.clk, 20, units="ns").start())
     h = DutHarness(dut)
     await h.reset()
@@ -1307,6 +1311,8 @@ async def test_23_shared_writeback(dut):
         (OP_FIFO_PUSH, "R0", 1), (OP_FIFO_PUSH, "R1", 2),
         (OP_CFG_WC, 0, "static_val", 0xCAFEBABE),
         (OP_FIFO_PUSH, 0x3456, 1), (OP_FIFO_PUSH, 0x0123, 2),
+        (OP_CFG_WC, 0, "data_pin", 0), (OP_CFG_WC, 0, "mode", WC_TX_MIMIC),
+        (OP_CFG_WC, 0, "frame_len", 32), (OP_CFG_WC, 0, "period", 4),
     ]
     for wc in (2, 3):
         prog += [
@@ -1315,19 +1321,31 @@ async def test_23_shared_writeback(dut):
             (OP_CFG_WC, wc, "period", 4), (OP_CFG_WC, wc, "sample_offset", 3),
             (OP_CFG_WC, wc, "bit_order", wc == 3),
         ]
-    prog += [(OP_START_WC, 12), (OP_SLEEP, 100),
+    prog += [(OP_START_WC, 0b1101), (OP_SLEEP, 150),
              (OP_WC_READ, 2, "FIFO1", "raw"), (OP_WC_READ, 3, "FIFO2", "raw"),
              (OP_WC_READ, 2, "FIFO1", "payload"), (OP_WC_READ, 3, "FIFO2", "payload"),
              (OP_HALT,)]
     await h.load_program(prog)
     await h.spi_xfer([CMD_FIFO3_PUSH, 0x89, 0xAB, 0xCD, 0xEF, 0x13, 0x57, 0x9B, 0xDF])
     await h.start_fsm()
-    await h.step(200)
+    # Masked positions use static_val. Other positions consume successive TX bits.
+    data = iter((0x13579BDF >> i) & 1 for i in range(32))
+    expected = [(0xCAFEBABE >> i) & 1 if (0x89ABCDEF >> i) & 1 else next(data)
+                for i in range(32)]
+    driven = []
+    for tick in range(300):
+        await h.step()
+        if int(dut.uio_oe.value) & 1:
+            driven.append((tick, int(dut.uio_out.value) & 1))
     assert h.halted()
-    wc0 = dut.user_project.gen_wc[0].u_wc
-    assert int(wc0.static_mask.value) == 0x89ABCDEF
-    assert int(wc0.tx_data.value) == 0x13579BDF
-    assert int(wc0.static_val.value) == 0xCAFEBABE
+    assert len(driven) == 32 * 4, f"P0 driven for {len(driven)} cycles"
+    start = driven[0][0]
+    assert driven == [(start + t, expected[t // 4]) for t in range(32 * 4)]
+    if not GL:
+        wc0 = dut.user_project.gen_wc[0].u_wc
+        assert int(wc0.static_mask.value) == 0x89ABCDEF
+        assert int(wc0.tx_data.value) == 0x13579BDF
+        assert int(wc0.static_val.value) == 0xCAFEBABE
     assert [await h.pop_fifo1() for _ in range(4)] == [0x89ABCDEF, 0x3456, 0xFFFF, 0xFFFF]
     assert [await h.pop_fifo2() for _ in range(4)] == [0x13579BDF, 0x0123, 0xFFFF, 0xFFFF]
 
@@ -1348,7 +1366,7 @@ async def _auto_frame(h, request, clocks, answer=(), expected=None):
         b = answer[t] if t < len(answer) else 1
         h.ext_out = (a << 8) | (b << 9)
         await h.step()
-        if int(h.dut.user_project.wc_ev_match.value) & 1:
+        if int(h.dut.probe_ev_match0.value):
             events.append(t)
         if int(h.dut.uio_oe.value) & 1:
             driven.append((t, int(h.dut.uio_out.value) & 1))
@@ -1397,7 +1415,7 @@ async def test_24_autonomous_reply(dut):
         assert await h.pop_fifo1() == units
         assert await h.pop_fifo1() == period
         assert await _aff_status(h) == [0x9C, 0, 10, 3]
-        assert not int(dut.user_project.rx_overrun.value)
+        assert not int(dut.probe_overrun.value)
         dut._log.info("autonomous %s period %d passed", fmt, period)
 
 
@@ -1438,10 +1456,29 @@ async def test_25_autonomous_reject(dut):
 async def test_26_bit_stuffing(dut):
     """USB NRZI and CAN bit stuffing on the pads, against the reference stuffer of the model tests."""
     sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "tests")))
-    from test_bit_stuffing import PIN, cases, check_case, stuff_program
+    from test_bit_stuffing import (
+        FINAL_SLOTS, PIN, cases, check_case, external_rx_pins, external_rx_program, stuff_program,
+    )
 
     cocotb.start_soon(Clock(dut.clk, 20, units="ns").start())
     h = DutHarness(dut)
+    for bits, expected in FINAL_SLOTS:
+        await h.reset()
+        h.ext_oe = (1 << 8) | (1 << 9)
+        await h.load_program(external_rx_program())
+        await h.start_fsm()
+        await h.step(64)
+        for pins in external_rx_pins(bits):
+            h.ext_out = pins
+            await h.step(6)
+        h.ext_out = 0
+        await h.step(32)
+        assert h.halted(), f"RX did not finish after {bits}"
+        status = (await h.spi_xfer([CMD_STATUS_READ, 0, 0]))[1]
+        assert status & 0x30 == 0x30, "expected both RX results"
+        raw, payload = await h.pop_fifo1(), await h.pop_fifo2()
+        assert raw == payload == expected, f"{bits}: raw={raw:#x}, payload={payload:#x}, expected={expected:#x}"
+
     for case in cases():
         name, words, width, frames, lut, enc, ts, rs, rx_len, _wire = case
         await h.reset()

@@ -11,12 +11,12 @@ import sys
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from model.chip import EV_WC1_DONE, ProtocolChip
+from model.chip import EV_WC0_DONE, EV_WC1_DONE, ProtocolChip
 from model.isa import (
     OP_CFG_WC, OP_HALT, OP_SLEEP, OP_START_WC, OP_WAIT_EV, OP_WC_LOAD, OP_WC_READ,
 )
 from model.wire_cell import (
-    LUT_NRZ, LUT_NRZI, PIN_NONE, RX_ENC_NRZ, RX_ENC_NRZI, RX_START_FALLING, WC_RX, WC_TX,
+    CLK_EXT_RISING, LUT_NRZ, LUT_NRZI, PIN_NONE, RX_ENC_NRZ, RX_ENC_NRZI, RX_START_FALLING, WC_RX, WC_TX,
 )
 
 PERIOD = 16
@@ -145,6 +145,53 @@ def check_case(case, line, t0, rx_fifo, status_fifo):
     assert status_fifo == [0], f"{name}: stuff errors {status_fifo}"
 
 
+def external_rx_program():
+    """Sample and advance together on rising P9. Read both result paths via SPI."""
+    return [
+        (OP_CFG_WC, 0, "mode", WC_RX),
+        (OP_CFG_WC, 0, "rx_pin", 8),
+        (OP_CFG_WC, 0, "clk_pin", 9),
+        (OP_CFG_WC, 0, "clk_src", CLK_EXT_RISING),
+        (OP_CFG_WC, 0, "cpha", 1),
+        (OP_CFG_WC, 0, "frame_len", 5),
+        (OP_CFG_WC, 0, "stuff", 5),
+        (OP_START_WC, 1),
+        (OP_WAIT_EV, EV_WC0_DONE, 500, "@timeout"),
+        (OP_WC_READ, 0, "FIFO1", "raw"),
+        (OP_WC_READ, 0, "FIFO2", "payload"),
+        "timeout:",
+        (OP_HALT,),
+    ]
+
+
+def external_rx_pins(bits):
+    for bit in bits:
+        for level in (0, 1):
+            yield (bit << 8) | (level << 9)
+
+
+FINAL_SLOTS = [
+    ([0, 0, 0, 0, 0, 1], 0),     # trailing stuffed one must be discarded
+    ([0, 0, 0, 0, 1], 0x10),     # ordinary last data one must be retained
+]
+
+
+def test_final_slot():
+    for bits, expected in FINAL_SLOTS:
+        chip = ProtocolChip()
+        chip.reset()
+        chip.fsm.load_program(external_rx_program())
+        for _ in range(64):
+            chip.step(0)
+        for pins in external_rx_pins(bits):
+            for _ in range(6):
+                chip.step(pins)
+        for _ in range(32):
+            chip.step(0)
+        assert chip.fsm.halted
+        assert chip.host_rx_fifo == [expected] and chip.host_status_fifo == [expected]
+
+
 def test_reference_stuffer():
     c = {k[0]: k for k in cases()}
     assert len(c["usb_nrzi"][9]) == 24 + 2           # two stuffed zeros in the run of 15 ones
@@ -160,6 +207,7 @@ def test_bit_stuffing_model():
 
 
 if __name__ == "__main__":
+    test_final_slot()
     test_reference_stuffer()
     test_bit_stuffing_model()
     print("PASS bit stuffing: USB NRZI across frames, CAN equal-bit with trailing stuff, missing-stuff detection")

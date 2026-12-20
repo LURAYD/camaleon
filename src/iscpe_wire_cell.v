@@ -357,6 +357,7 @@ module iscpe_wire_cell #(
 
   // Bit stuffing: the run is counted at the end of each data slot.
   wire       stuff_en      = (stuff_len != 3'd0);
+  wire       rec_data      = rec_en && !stuff_slot;
   wire       slot_bit      = is_rx_only ? (rec_en ? rec_bit : slot_rx_q) : raw_tx_bit;
   wire       run_same      = stuff_ones ? slot_bit : (slot_bit == run_bit);
   wire [2:0] run_next      = run_same ? (run_cnt + 3'd1) : (stuff_ones ? 3'd0 : 3'd1);
@@ -672,7 +673,7 @@ module iscpe_wire_cell #(
               mismatch_cnt <= mismatch_cnt + 6'd1;
             end
           end
-          if (rec_en && !stuff_slot) begin
+          if (rec_data) begin
             if (rec_bit && (logical_idx < MAX_BITS_6)) begin
               rx_raw_q[lidx_n] <= 1'b1;
             end
@@ -723,7 +724,8 @@ module iscpe_wire_cell #(
                 ev_match <= (final_err_cnt <= err_tol);
                 ev_err   <= (final_err_cnt >  err_tol);
               end else begin
-                rx_payload_q <= (rec_en && rec_bit && (logical_idx < MAX_BITS_6)) ? (rx_raw_q | (BIT_ONE << lidx_n)) : rx_raw_q;
+                // A simultaneous sample and frame close can be a trailing stuff slot.
+                rx_payload_q <= (rec_data && rec_bit && (logical_idx < MAX_BITS_6)) ? (rx_raw_q | (BIT_ONE << lidx_n)) : rx_raw_q;
               end
 
               if (shadow_reload) begin
