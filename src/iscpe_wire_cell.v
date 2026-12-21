@@ -295,7 +295,7 @@ module iscpe_wire_cell #(
   end
 
   // Combinational next-state for RX recording & bit advance
-  reg rec_en;
+  reg sample_due;
   reg rec_bit;
   reg rec_extra_err;
   reg rec_update_nrzi;
@@ -303,7 +303,7 @@ module iscpe_wire_cell #(
   reg adv_last_line;
 
   always @(*) begin
-    rec_en          = 1'b0;
+    sample_due      = 1'b0;
     rec_bit         = 1'b0;
     rec_extra_err   = 1'b0;
     rec_update_nrzi = 1'b0;
@@ -313,7 +313,7 @@ module iscpe_wire_cell #(
     if (active) begin
       if (is_rx_only && rx_pwm_mode) begin
         if (in_pulse && ((rx_in == idle_out) || (timer >= period))) begin
-          rec_en  = 1'b1;
+          sample_due = 1'b1;
           rec_bit = (timer >= sample_offset) ^ rx_pwm_inv;
           adv_en  = 1'b1;
         end
@@ -321,7 +321,7 @@ module iscpe_wire_cell #(
         adv_last_line = line_val_ext;
         if (!cpha) begin
           if (sample_edge && is_rx_mode) begin
-            rec_en  = 1'b1;
+            sample_due = 1'b1;
             rec_bit = rx_in;
           end
           if ((shift_edge && sampled_this_bit) ||
@@ -331,7 +331,7 @@ module iscpe_wire_cell #(
         end else begin
           if (sample_edge) begin
             if (is_rx_mode) begin
-              rec_en  = 1'b1;
+              sample_due = 1'b1;
               rec_bit = rx_in;
             end
             adv_en = 1'b1;
@@ -339,8 +339,8 @@ module iscpe_wire_cell #(
         end
       end else begin
         adv_last_line = line_val_int;
-        if (!stalled_now && is_rx_mode && !sampled_this_bit && (timer >= sample_offset)) begin
-          rec_en = 1'b1;
+        if (is_rx_mode && !sampled_this_bit && (timer >= sample_offset)) begin
+          sample_due = 1'b1;
           if (rx_enc == RX_ENC_MANCHESTER) begin
             rec_bit       = rx_in;
             rec_extra_err = (first_half_rx == rx_in);
@@ -359,12 +359,19 @@ module iscpe_wire_cell #(
   end
 
   // Bit stuffing: the run is counted at the end of each data slot.
+  // Internal-clock stretching blocks both recording and advance. Compute
+  // the candidate run without waiting for the TX-dependent stretch check.
+  // PWM capture has its own edge timing and ignores clock stretching.
+  wire       rec_en        = sample_due && (!stalled_now || (is_rx_only && rx_pwm_mode));
   wire       stuff_en      = (stuff_len != 3'd0);
   wire       rec_data      = rec_en && !stuff_slot;
-  wire       slot_bit      = is_rx_only ? (rec_en ? rec_bit : slot_rx_q) : raw_tx_bit;
+  wire       slot_bit      = is_rx_only ? (sample_due ? rec_bit : slot_rx_q) : raw_tx_bit;
   wire       run_same      = stuff_ones ? slot_bit : (slot_bit == run_bit);
-  wire [2:0] run_next      = run_same ? (run_cnt + 3'd1) : (stuff_ones ? 3'd0 : 3'd1);
-  wire       stuff_trig    = stuff_en && !stuff_slot && (run_next == stuff_len);
+  wire [2:0] run_inc       = run_cnt + 3'd1;
+  wire [2:0] run_restart   = stuff_ones ? 3'd0 : 3'd1;
+  wire [2:0] run_next      = run_same ? run_inc : run_restart;
+  wire       stuff_trig    = stuff_en && !stuff_slot &&
+                             (run_same ? (run_inc == stuff_len) : (run_restart == stuff_len));
 
   wire [5:0] next_bit_idx  = bit_idx + 6'd1;
   wire       finishing     = adv_en && ((stuff_en && stuff_slot) ? (bit_idx >= frame_len)
