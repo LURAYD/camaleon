@@ -10,6 +10,7 @@ module tb_bounds;
   reg [15:0] value = 0;
   reg [4:0] id = 0;
   reg write_wc = 0, write_learn = 0, start = 0;
+  reg start_wc = 0;
   wire [15:0] learned_t, response_delay;
   wire done;
   integer errors = 0;
@@ -20,7 +21,7 @@ module tb_bounds;
     .csr_full32(1'b0), .csr_wdata32(32'd0), .apply_learn(1'b0),
     .learn_tx_pin(5'd0), .learn_mode(3'd0), .learn_t_min(16'd0),
     .learn_len(6'd0), .learn_idle_lvl(1'b1), .learn_static_val(32'd0),
-    .learn_static_mask(32'd0), .cmd_start(1'b0), .cmd_stop(1'b0),
+    .learn_static_mask(32'd0), .cmd_start(start_wc), .cmd_stop(1'b0),
     .load_tx(1'b0), .load_tx_data(32'd0), .rx_consume(1'b0), .rx_read_raw(1'b0)
   );
   iscpe_learn learner (
@@ -30,6 +31,14 @@ module tb_bounds;
     .start_nframes(4'd1), .t_min(learned_t), .learn_done_lvl(done),
     .resp_delay(response_delay)
   );
+
+  // Compare the registered address to its original combinational definition.
+  always @(negedge clk) begin
+    if (rst_n && wc.logical_idx !== (wc.bit_order ? wc.frame_len - 6'd1 - wc.bit_idx : wc.bit_idx)) begin
+      $display("FAIL logical index %d at bit %d length %d", wc.logical_idx, wc.bit_idx, wc.frame_len);
+      $finish_and_return(1);
+    end
+  end
 
   task check_period;
     input [15:0] period;
@@ -56,6 +65,23 @@ module tb_bounds;
     check_period(65535,-128,65407);
     check_period(10,-128,2);
     check_period(40,-7,33);
+
+    // Exercise reverse indexing across stuffing, a live resize, and restart.
+    write_wc=1; id=22; value=0; @(negedge clk);
+    id=7; value=1; @(negedge clk);
+    id=9; value=4; @(negedge clk);
+    id=8; value=1; @(negedge clk);
+    id=30; value=2; @(negedge clk);
+    write_wc=0; start_wc=1; @(negedge clk); start_wc=0;
+    repeat (9) @(negedge clk);
+    if (wc.stuff_slot !== 1 || wc.logical_idx !== 5) $finish_and_return(1);
+    write_wc=1; id=16; value=12; @(negedge clk);
+    id=8; value=0; @(negedge clk);
+    write_wc=0; repeat (6) @(negedge clk);
+    write_wc=1; id=8; value=1; @(negedge clk);
+    write_wc=0; start_wc=1; @(negedge clk); start_wc=0;
+    repeat (80) @(negedge clk);
+    if (wc.active !== 0 || wc.bit_idx !== 12) $finish_and_return(1);
 
     // A 65539-clock pulse must not alias to a three-clock histogram entry.
     start=1; @(negedge clk); start=0;

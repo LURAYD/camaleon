@@ -192,8 +192,10 @@ module iscpe_wire_cell #(
   wire clk_rising  = (!prev_clk_in) && clk_in;
   wire clk_falling = prev_clk_in && (!clk_in);
 
-  // Current logical bit index
-  wire [5:0] logical_idx = bit_order ? (frame_len - 6'd1 - bit_idx) : bit_idx;
+  // Keep the address in step with bit_idx, including live CSR changes.
+  // This keeps a subtractor off the TX / stuffing / shadow reload path.
+  reg [5:0] logical_idx;
+  wire [5:0] first_idx = bit_order ? (frame_len - 6'd1) : 6'd0;
   wire [4:0] lidx5 = logical_idx[4:0];
   wire [IDX_W-1:0] lidx_n = logical_idx[IDX_W-1:0];
   wire [IDX_W-1:0] pay_idx_n = payload_idx[IDX_W-1:0];
@@ -216,14 +218,15 @@ module iscpe_wire_cell #(
                            (period_sum < 18'sd2) ? 16'd2 :
                            (period_sum > 18'sd65535) ? 16'hffff : period_sum[15:0];
 
-  wire [15:0] cur_split    = raw_tx_bit ? t_split1 : t_split0;
-  wire        cur_phase    = (timer >= cur_split);
+  wire        cur_phase    = raw_tx_bit ? (timer >= t_split1) : (timer >= t_split0);
   wire [ 3:0] lut_idx_int  = {raw_tx_bit, prev_bit, cur_phase, state_ff};
   wire [ 3:0] lut_idx_ext  = {raw_tx_bit, prev_bit, 1'b0, state_ff};
   wire        line_val_int = lut4[lut_idx_int];
   wire        line_val_ext = lut4[lut_idx_ext];
 
   wire [15:0] cfg16    = csr_full32 ? csr_wdata32[15:0] : csr_imm16;
+  wire [5:0] cfg_len   = (cfg16[5:0] == 6'd0) ? 6'd1 :
+                         (cfg16[5:0] > MAX_BITS_6) ? MAX_BITS_6 : cfg16[5:0];
   wire [31:0] wr32_val = csr_full32 ? csr_wdata32 :
                          (csr_hi ? {csr_imm16, (csr_id == 5'd19 ? static_val[15:0] : static_mask[15:0])}
                                  : {16'd0, csr_imm16});
@@ -442,6 +445,7 @@ module iscpe_wire_cell #(
       mismatch_cnt      <= 6'd0;
       match_ok          <= 1'b0;
       bit_idx           <= 6'd0;
+      logical_idx       <= 6'd0;
       payload_idx       <= 5'd0;
       rx_pay_idx        <= 5'd0;
       timer             <= 16'd0;
@@ -477,7 +481,10 @@ module iscpe_wire_cell #(
           5'd5:  clk_idle        <= cfg16[0];
           5'd6:  cpha            <= cfg16[0];
           5'd7:  mode            <= cfg16[2:0];
-          5'd8:  bit_order       <= cfg16[0];
+          5'd8: begin
+            bit_order   <= cfg16[0];
+            logical_idx <= cfg16[0] ? frame_len - 6'd1 - bit_idx : bit_idx;
+          end
           5'd9:  period          <= cfg16;
           5'd10: t_split0        <= cfg16;
           5'd11: t_split1        <= cfg16;
@@ -485,8 +492,10 @@ module iscpe_wire_cell #(
           5'd13: clk_src         <= cfg16[1:0];
           5'd14: rx_start_edge   <= cfg16[1:0];
           5'd15: lut4            <= cfg16;
-          5'd16: frame_len       <= (cfg16[5:0] == 6'd0) ? 6'd1 :
-                                    (cfg16[5:0] > MAX_BITS[5:0]) ? MAX_BITS[5:0] : cfg16[5:0];
+          5'd16: begin
+            frame_len   <= cfg_len;
+            logical_idx <= bit_order ? cfg_len - 6'd1 - bit_idx : bit_idx;
+          end
           5'd17: idle_out        <= cfg16[0];
           5'd18: drive_when_idle <= cfg16[0];
           5'd19: static_val      <= wr32_val[MAX_BITS-1:0];
@@ -537,6 +546,7 @@ module iscpe_wire_cell #(
         armed             <= 1'b0;
         tx_shadow_valid   <= 1'b0;
         bit_idx           <= 6'd0;
+        logical_idx       <= 6'd0;
         payload_idx       <= 5'd0;
         rx_pay_idx        <= 5'd0;
         timer             <= 16'd0;
@@ -564,6 +574,7 @@ module iscpe_wire_cell #(
         mismatch_cnt      <= 6'd0;
         match_ok          <= 1'b0;
         bit_idx           <= 6'd0;
+        logical_idx       <= first_idx;
         payload_idx       <= 5'd0;
         rx_pay_idx        <= 5'd0;
         timer             <= 16'd0;
@@ -602,6 +613,7 @@ module iscpe_wire_cell #(
               armed             <= 1'b0;
               active            <= 1'b1;
               bit_idx           <= 6'd0;
+              logical_idx       <= first_idx;
               sampled_this_bit  <= 1'b0;
               resynced_this_bit <= 1'b0;
               first_half_rx     <= rx_in;
@@ -708,6 +720,7 @@ module iscpe_wire_cell #(
                 payload_idx <= payload_idx + 5'd1;
               end
               bit_idx <= next_bit_idx;
+              logical_idx <= bit_order ? logical_idx - 6'd1 : next_bit_idx;
             end
             if (!(is_rx_only && (rx_enc == RX_ENC_NRZI))) begin
               prev_bit <= adv_last_line;
@@ -746,6 +759,7 @@ module iscpe_wire_cell #(
                 mismatch_cnt      <= 6'd0;
                 match_ok          <= 1'b0;
                 bit_idx           <= 6'd0;
+                logical_idx       <= first_idx;
                 payload_idx       <= 5'd0;
                 rx_pay_idx        <= 5'd0;
                 timer             <= 16'd0;

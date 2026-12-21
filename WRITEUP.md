@@ -16,7 +16,7 @@
 3. **An autonomous hardware reflex transponder (`UNIT_REFLEX`, `WC0 → WC1`)** that triggers deterministic hardware-timed replies with payload forwarding completely decoupled from Micro-FSM SRAM, CRC, or FIFO stalls.
 4. **A 32-bit binary Micro-FSM orchestrator** executing from one hardened **IHP `RM_IHPSG13_1P_512x32_c2_bm_bist` 16-kbit SRAM** macro alongside a programmable 1-to-32-bit **MSB-aligned nibble-serial CRC engine** and four Host-SPI-accessible FIFOs.
 
-The affine reply unit learns stateless byte transformations from observed frame pairs and abstains on uncovered requests. The verification suite includes 11 baseline Python scenarios, an affine model check, a bit-stuffing check, 26 full-chip RTL tests, two boundary benches, four tests using three third-party protocol libraries and 18 mutations of the Python model. For direct REFLEX requests, the measured WC0-event-to-WC1-output delay in the internal-clock tests was the programmed delay plus two cycles. The separate affine path delivered all 494 held-out replies across two transformations at the programmed 11-cycle deadline from acceptance. Generic synthesis with Yosys 0.71 produced 3,546 flip-flops and one black-box SRAM after flattening.
+The affine reply unit learns stateless byte transformations from observed frame pairs and abstains on uncovered requests. The verification suite includes 11 baseline Python scenarios, an affine model check, a bit-stuffing check, 26 full-chip RTL tests, two boundary benches, four tests using three third-party protocol libraries and 18 mutations of the Python model. For direct REFLEX requests, the measured WC0-event-to-WC1-output delay in the internal-clock tests was the programmed delay plus two cycles. The separate affine path delivered all 494 held-out replies across two transformations at the programmed 11-cycle deadline from acceptance. Generic synthesis with Yosys 0.71 produced 3,570 flip-flops and one black-box SRAM after flattening.
 
 ---
 
@@ -148,8 +148,10 @@ Hardening an IHP `RM_IHPSG13_1P_512x32_c2_bm_bist` macro inside Tiny Tapeout's s
 Run [`50581024139`](https://github.com/LURAYD/camaleon/actions/runs/50581024139) (LibreLane `3.1.0.dev4`, pinned in the GDS workflow) is the first build to complete the flow. Three changes got it there:
 
 1. **SRAM in the corner.** Metal3 is the tile's only horizontal routing layer, and the macro blocks it over 417 × 189 µm. At `[273.12, 3.78]` the SRAM had logic on both sides, global routing ended with 1,174 Metal3 overflow, and 318 of 326 detailed-routing errors were shorts over the macro. At `[3.36, 3.78]` (Ken Pettit's spot on the same stripe grid) overflow is 0 and detailed routing ends with 0 errors. LVS is clean.
-2. **Hold uncertainty 0.10 ns.** [`src/base.sdc`](src/base.sdc) is LibreLane's base SDC with `set_clock_uncertainty -hold 0.10` (setup keeps 0.25 ns). Clocks are propagated after CTS, so the measured skew (0.13 ns) is already in every hold check. At 0.25 ns, 3,278 flip-flops failed fast-corner hold by 44 ps on average and repair added 3,727 buffers (+10% area). Now repair adds 59, and hold is met in all three corners with 0.05 ns or more.
-3. **Typical-corner setup sign-off.** At 20 ns, setup slack is +4.16 ns at typical (1.20 V, 25 °C) and +9.76 ns at fast, but −5.53 ns at slow (1.08 V, 125 °C), on 248 endpoints; the worst path starts at the SRAM output. `TIMING_VIOLATION_CORNERS` is `["*typ*"]`, as in Pettit's Prism, whose slow corner is also negative. **Camaleón is specified for 50 MHz at typical conditions; at the slow corner the worst path needs about 25.5 ns (≈39 MHz).** Hold is still checked in every corner. Max slew is checked at typical; the slow corner had 8 pins over its 2.507 ns limit by at most 0.29 ns, and design repair now keeps a 25% slew margin.
+2. **Hold uncertainty 0.10 ns.** [`src/base.sdc`](src/base.sdc) is LibreLane's base SDC with `set_clock_uncertainty -hold 0.10` (setup keeps 0.25 ns). Clocks are propagated after CTS, so the measured skew (0.13 ns) is already in every hold check. At 0.25 ns, 3,278 flip-flops failed fast-corner hold by 44 ps on average and repair added 3,727 buffers (+10% area). In that run repair added 59, and hold is met in all three corners with 0.05 ns or more.
+3. **Initial typical-corner setup sign-off.** Run [`50695706615`](https://github.com/LURAYD/camaleon/actions/runs/50695706615) later achieved +4.78 ns setup at typical and +9.88 ns at fast, with −4.27 ns on the worst of 516 failing endpoints at slow (1.08 V, 125 °C). Its timing checker accepted setup at typical only.
+
+**Current 50 MHz target.** Setup, hold, slew and capacitance must pass in all three corners. Each Wire Cell tracks its logical bit address in a six-bit register. LEARN counts pulse widths from one and computes four candidate averages in parallel. The micro-FSM selects register write data independently of stall detection. These changes preserve the instruction and pin schedules. The resizer targets extra setup slack after CTS and global routing to cover the delay added by detailed routing. The extracted timing report for each build determines whether it meets the 20 ns period.
 
 *Attribution:* `odb_stripes.py`, `odb_sram_diodes.py`, and the Netgen JSON escape workaround are adapted under Apache-2.0 from Ken Pettit (`kdp1965/ihp-um-janestreet-prism`) and Mike Kovetsky (`MikeKovetsky/protoemu`), with `odb_sram_buffers.py` adapted for Camaleón's single-macro (`MACROS=1`) architecture.
 
@@ -159,18 +161,18 @@ Yosys 0.71, with the 512×32 SRAM treated as a black box, gives the following hi
 
 | Subsystem | Flip-flops |
 | :--- | ---: |
-| WC0 and WC1 | 786 |
-| WC2 and WC3 | 530 |
+| WC0 and WC1 | 798 |
+| WC2 and WC3 | 542 |
 | LEARN | 316 |
 | Micro-FSM | 354 |
 | CRC | 175 |
 | REFLEX and sticky status | 71 |
 | Host SPI, four FIFOs and pad registers | 1,112 |
 | Affine reducer and controller | 215 |
-| **Hierarchical total** | **3,559** |
-| **Flattened total** | **3,546** |
+| **Hierarchical total** | **3,583** |
+| **Flattened total** | **3,570** |
 
-With the affine unit enabled in both builds, sharing registers and narrowing the receive paths reduced the flattened count from 3,810 to 3,506 flip-flops (−304, 8.0%) and from 30,088 to 29,405 generic combinational primitives (−683, 2.3%). The micro-FSM issues one destination write per instruction and shares its registered data across destinations (−144 bits). SPI uses the completed receive accumulator directly (−88). WC2 and WC3 zero-extend 16-bit results at the read port (−64). The affine reducer reuses its final byte during the valid cycle (−8). Adding autonomous discovery to that compact baseline kept the same 3,506 flip-flops and changed the generic primitive count from 29,405 to 29,395 (+29 multiplexers, +2 OR, +1 NOT, −42 AND). The 207-word program fits the existing 512-word SRAM. Bit stuffing then added 40 flip-flops (3,506 to 3,546, +1.1%) and 493 generic cells (+1.5%). Shared buses can increase fanout. These generic counts do not measure routed area or timing.
+With the affine unit enabled in both builds, sharing registers and narrowing the receive paths reduced the flattened count from 3,810 to 3,506 flip-flops (−304, 8.0%) and from 30,088 to 29,405 generic combinational primitives (−683, 2.3%). The micro-FSM issues one destination write per instruction and shares its registered data across destinations (−144 bits). SPI uses the completed receive accumulator directly (−88). WC2 and WC3 zero-extend 16-bit results at the read port (−64). The affine reducer reuses its final byte during the valid cycle (−8). Adding autonomous discovery to that compact baseline kept the same 3,506 flip-flops and changed the generic primitive count from 29,405 to 29,395 (+29 multiplexers, +2 OR, +1 NOT, −42 AND). The 207-word program fits the existing 512-word SRAM. Bit stuffing then added 40 flip-flops (3,506 to 3,546, +1.1%) and 493 generic cells (+1.5%). Registering the bit addresses added 24 flip-flops (3,546 to 3,570). Shared buses can increase fanout. These generic counts do not measure routed area or timing.
 
 ```sh
 yosys -p 'read_verilog src/*.v; synth -top tt_um_lurayd_camaleon -noabc; stat'
@@ -235,7 +237,7 @@ To evaluate the hardware and sample-efficiency trade-off against a conventional 
 | **Core combinational primitives** | **433** (581 total cells) | 4,239 (6,563 total cells) | **9.8× fewer** (−89.8%) |
 | **Controller flip-flops** (same interface) | **215** | 2,391 | **11.1× fewer** (−91.0%) |
 | **Controller combinational primitives** | **1,201** (1,417 total cells) | 5,004 (7,396 total cells) | **4.17× fewer** (−76.0%) |
-| **Full-chip FF impact** | **3,546 FFs** | 5,722 FFs (+2,176 net) | **+61.4% total chip FFs** (single 1P SRAM already executes the 207-word Micro-FSM) |
+| **Full-chip FF impact** | **3,570 FFs** | 5,746 FFs (+2,176 net) | **+61.0% total chip FFs** (single 1P SRAM already executes the 207-word Micro-FSM) |
 | **Scaling in payload width $N$** | $O(N^2)$ FFs · $N+1$ examples | $O(N \cdot 2^N)$ bits · $2^N$ examples | Quadratic vs. exponential |
 | **Minimum pad reply deadline** | 11 cycles (220 ns @ 50 MHz) | **3 cycles** (60 ns @ 50 MHz) | Table is 8 cycles faster below 11 cycles; identical for gaps $\ge 11$ cycles |
 | **Coverage after $k = 9$ pairs (`CRC8-Affine`)** | **256 / 256 (100%)** | 9 / 256 (3.5%) | **96.5% fewer training examples** |

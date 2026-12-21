@@ -188,7 +188,7 @@ module iscpe_micro_fsm (
   end
 
   wire [31:0] djnz_val   = regs[r_d] - 32'd1;
-  wire        djnz_take  = (djnz_val != 32'd0);
+  wire        djnz_take  = (regs[r_d] != 32'd1);
   wire        will_branch = executing && !instr_stall && (
       ((op == OP_JMP)  && jmp_take) ||
       ((op == OP_DJNZ) && djnz_take) ||
@@ -236,13 +236,59 @@ module iscpe_micro_fsm (
   wire [18:0] pin_set_oe   = w[26] ? {w[5:0],   13'd0} : {11'd0, w[7:0]};
   wire [19:0] sleep_val    = w[26] ? regs[r_s_fp][19:0] : w[19:0];
 
+  // Decode the register data in parallel with backpressure. Only the
+  // write enable depends on stalls, never the selection of ALU operands.
+  wire pin_sample = (w[4:0] < 5'd19) ? pins_in_sync[w[4:0]] : 1'b1;
+  wire [31:0] pull_data = w[24] ? fifo3_dout : fifo0_dout;
+  reg reg_write;
+  reg [1:0] reg_dest;
+  reg [31:0] reg_data;
+  always @(*) begin
+    reg_write = 1'b1;
+    reg_dest = r_d;
+    reg_data = 32'd0;
+    case (op)
+      OP_LDI: reg_data = w[24] ? {w[15:0], w[23] ? alu_a[15:0] : 16'd0}
+                               : {16'd0, w[15:0]};
+      OP_ALU: begin
+        reg_write = (w[24:21] != 4'd7);
+        reg_data = alu_res;
+      end
+      OP_PIN_GET: reg_data = {31'd0, pin_sample};
+      OP_WC_READ: begin
+        reg_write = (w[24:23] == 2'd0) || (w[24:23] == 2'd3);
+        reg_dest = w[22:21];
+        reg_data = wc_rd_val;
+      end
+      OP_APPLY_LEARN: begin
+        reg_dest = 2'd3;
+        reg_data = {16'd0, learn_resp_delay};
+      end
+      OP_OBSERVE: begin
+        reg_dest = 2'd3;
+        reg_data = {10'd0, observe_data};
+      end
+      OP_FIFO_PULL: reg_data = pull_data;
+      OP_CRC_READ: reg_data = crc_out;
+      OP_DJNZ: reg_data = djnz_val;
+      default: reg_write = 1'b0;
+    endcase
+  end
+
   integer i;
+  always @(posedge clk) begin
+    if (!rst_n || host_start_pulse || soft_rst) begin
+      for (i = 0; i < 4; i = i + 1) regs[i] <= 32'd0;
+    end else if (executing && !instr_stall && reg_write) begin
+      regs[reg_dest] <= reg_data;
+    end
+  end
+
   always @(posedge clk) begin
     if (!rst_n) begin
       halted           <= 1'b1;
       pc               <= 9'd0;
       link             <= 9'd0;
-      for (i = 0; i < 4; i = i + 1) regs[i] <= 32'd0;
       flag_z           <= 1'b0;
       flag_lt          <= 1'b0;
       fetch_stall      <= 1'b1;
@@ -295,7 +341,6 @@ module iscpe_micro_fsm (
         halted          <= 1'b0;
         pc              <= 9'd0;
         link            <= 9'd0;
-        for (i = 0; i < 4; i = i + 1) regs[i] <= 32'd0;
         flag_z          <= 1'b0;
         flag_lt         <= 1'b0;
         fetch_stall     <= 1'b1;
@@ -308,7 +353,6 @@ module iscpe_micro_fsm (
         halted          <= 1'b1;
         pc              <= 9'd0;
         link            <= 9'd0;
-        for (i = 0; i < 4; i = i + 1) regs[i] <= 32'd0;
         flag_z          <= 1'b0;
         flag_lt         <= 1'b0;
         fetch_stall     <= 1'b1;
@@ -348,21 +392,12 @@ module iscpe_micro_fsm (
           case (op)
             OP_NOP: ;
             OP_HALT: halted <= 1'b1;
-            OP_LDI: begin
-              if (!w[24]) begin
-                regs[r_d] <= {16'd0, w[15:0]};
-              end else if (w[23]) begin
-                regs[r_d] <= {w[15:0], regs[r_d][15:0]};
-              end else begin
-                regs[r_d] <= {w[15:0], 16'd0};
-              end
-            end
+            OP_LDI, OP_OBSERVE, OP_CRC_READ: ; // Register write only
             OP_ALU: begin
               if (w[24:21] == 4'd7) begin
                 flag_z  <= (alu_a == alu_b);
                 flag_lt <= (alu_a < alu_b);
               end else begin
-                regs[r_d] <= alu_res;
                 flag_z    <= (alu_res == 32'd0);
                 flag_lt   <= 1'b0;
               end
@@ -371,10 +406,7 @@ module iscpe_micro_fsm (
               pin_out_ovr <= (pin_out_ovr & ~pin_set_mask) | (pin_set_val & pin_set_mask);
               pin_oe_ovr  <= (pin_oe_ovr  & ~pin_set_mask) | (pin_set_oe  & pin_set_mask);
             end
-            OP_PIN_GET: begin
-              regs[r_d] <= {31'd0, (w[4:0] < 5'd19) ? pins_in_sync[w[4:0]] : 1'b1};
-              flag_z    <= !((w[4:0] < 5'd19) ? pins_in_sync[w[4:0]] : 1'b1);
-            end
+            OP_PIN_GET: flag_z <= !pin_sample;
             OP_CFG_REG: begin
               csr_wr      <= 1'b1;
               csr_unit    <= w[26:24];
@@ -398,7 +430,6 @@ module iscpe_micro_fsm (
                 fifo2_push <= 1'b1;
                 write_data <= wc_rd_val;
               end else begin
-                regs[w[22:21]] <= wc_rd_val;
                 flag_z         <= (wc_rd_val == 32'd0);
               end
             end
@@ -421,13 +452,9 @@ module iscpe_micro_fsm (
               apply_learn_mask <= (4'b0001 << w[26:25]);
               apply_tx_pin     <= w[24:20];
               apply_mode       <= w[19:17];
-              regs[3]          <= {16'd0, learn_resp_delay};
             end
-            // Read live registered LEARN and AFFINE outputs, without arming a WC.
-            OP_OBSERVE: regs[3] <= {10'd0, observe_data};
             OP_FIFO_PULL: begin
-              regs[r_d] <= w[24] ? fifo3_dout : fifo0_dout;
-              flag_z    <= ((w[24] ? fifo3_dout : fifo0_dout) == 32'd0);
+              flag_z    <= (pull_data == 32'd0);
               if (w[24]) fifo3_pop <= 1'b1;
               else       fifo0_pop <= 1'b1;
             end
@@ -441,11 +468,9 @@ module iscpe_micro_fsm (
               write_data     <= regs[r_d];
               crc_feed_nbits <= w[23:18];
             end
-            OP_CRC_READ: regs[r_d] <= crc_out;
             OP_SLEEP:    sleep_cnt <= (sleep_val > 20'd0) ? (sleep_val - 20'd1) : 20'd0;
             OP_JMP:      if (jmp_take)  pc <= w[8:0];
             OP_DJNZ: begin
-              regs[r_d] <= djnz_val;
               flag_z    <= !djnz_take;
               if (djnz_take) pc <= w[8:0];
             end

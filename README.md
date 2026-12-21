@@ -42,7 +42,7 @@ from model.isa import assemble_to_words
 words = assemble_to_words(auto_reply_program())
 ```
 
-The [traffic contract](docs/ARCHITECTURE_SPEC.md#autonomous-discovery) assumes isolated idle-high frames, a shared encoding and period, one LSB-first byte, and a stateless affine response. The reference output must be isolated from P0. RTL tests 24 and 25 cover detection, validation and refusal to transmit. Autonomous discovery added no flip-flops; the whole design synthesizes to 3,546.
+The [traffic contract](docs/ARCHITECTURE_SPEC.md#autonomous-discovery) assumes isolated idle-high frames, a shared encoding and period, one LSB-first byte, and a stateless affine response. The reference output must be isolated from P0. RTL tests 24 and 25 cover detection, validation and refusal to transmit. Autonomous discovery added no flip-flops; the whole design synthesizes to 3,570.
 
 ## Learn a byte response from nine examples
 

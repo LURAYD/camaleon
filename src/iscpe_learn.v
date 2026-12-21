@@ -67,7 +67,8 @@ module iscpe_learn (
   reg        prev_in;
   reg        prev_in2;
   // CAL and CAPTURE share one timer. Maximum idle gap is 65535 << 4.
-  reg [19:0] since_edge;
+  // Count from one so the current pulse width is available directly at Q.
+  reg [19:0] elapsed;
   reg [ 5:0] valid_pulses;
 
   reg        in_frame;
@@ -109,7 +110,7 @@ module iscpe_learn (
     end
   end
 
-  wire [19:0] elapsed = (&since_edge) ? since_edge : since_edge + 20'd1;
+  wire [19:0] elapsed_next = (&elapsed) ? elapsed : elapsed + 20'd1;
   wire [15:0] pulse_w_now = elapsed[15:0];
 
   // 4-bin histogram insertion combinational helper
@@ -187,7 +188,14 @@ module iscpe_learn (
   wire [ 5:0] eff_cap32   = (eff_raw > 7'd32) ? 6'd32 : eff_raw[5:0];
   wire [ 5:0] eff_len     = (eff_cap32 > bit_idx_p1) ? bit_idx_p1 : eff_cap32;
 
-  wire [16:0] avg_sum     = {1'b0, bin_w[ins_idx]} + {1'b0, pulse_w_now};
+  // Compute the averages while the histogram selects the matching bin.
+  wire [16:0] avg_sum [0:3];
+  genvar b;
+  generate
+    for (b = 0; b < 4; b = b + 1) begin : gen_avg
+      assign avg_sum[b] = {1'b0, bin_w[b]} + {1'b0, pulse_w_now};
+    end
+  endgenerate
 
   wire        s_init1     = (start_pin1 < 5'd19) ? pins_in_sync[start_pin1] : 1'b1;
   wire        s_init2     = (start_pin2 < 5'd19) ? pins_in_sync[start_pin2] : 1'b1;
@@ -226,7 +234,7 @@ module iscpe_learn (
 
       in_frame           <= 1'b0;
       sample_timer       <= 16'd0;
-      since_edge         <= 20'd0;
+      elapsed            <= 20'd1;
       bit_idx            <= 6'd0;
       last_active_bit    <= 6'd0;
       cur_frame          <= 32'd0;
@@ -271,7 +279,7 @@ module iscpe_learn (
         valid_pulses    <= 6'd0;
         in_frame        <= 1'b0;
         sample_timer    <= 16'd0;
-        since_edge      <= 20'd0;
+        elapsed         <= 20'd1;
         bit_idx         <= 6'd0;
         last_active_bit <= 6'd0;
         cur_frame       <= 32'd0;
@@ -285,21 +293,23 @@ module iscpe_learn (
         prev_in2     <= sig2;
 
         if ((state == ST_CAPTURE) && (pin_secondary != PIN_NONE) && (resp_delay == 16'd0)) begin
-          if (edge2 && in_frame && (sig1 == idle_lvl) && (since_edge > 20'd0)) begin
+          if (edge2 && in_frame && (sig1 == idle_lvl) && (elapsed > 20'd1)) begin
             resp_delay <= (|elapsed[19:16]) ? 16'hffff : elapsed[15:0];
           end
         end
 
         if (state == ST_CAL) begin
           if (edge1) begin
-            since_edge <= 20'd0;
+            elapsed <= 20'd1;
             // Longer pulses cannot be represented in a histogram bin.
             if (!(|elapsed[19:16]) && (pulse_w_now >= {12'd0, glitch_min})) begin
               if (valid_pulses < 6'd63) begin
                 valid_pulses <= valid_pulses + 6'd1;
               end
               if (ins_action == 2'd1) begin
-                bin_w[ins_idx] <= avg_sum[16:1];
+                for (k = 0; k < 4; k = k + 1) begin
+                  if (ins_idx == k[1:0]) bin_w[k] <= avg_sum[k][16:1];
+                end
                 if (bin_c[ins_idx] < 4'd15) begin
                   bin_c[ins_idx] <= bin_c[ins_idx] + 4'd1;
                 end
@@ -314,9 +324,9 @@ module iscpe_learn (
               idle_lvl   <= sig1;
               state      <= ST_CAPTURE;
               in_frame   <= 1'b0;
-              since_edge <= 20'd0;
+              elapsed    <= 20'd1;
             end else begin
-              since_edge <= elapsed;
+              elapsed <= elapsed_next;
             end
           end
         end else begin
@@ -326,13 +336,13 @@ module iscpe_learn (
             if (edge1 && (sig1 != idle_lvl)) begin
               in_frame        <= 1'b1;
               sample_timer    <= 16'd0;
-              since_edge      <= 20'd0;
+              elapsed         <= 20'd1;
               bit_idx         <= 6'd0;
               last_active_bit <= 6'd0;
               cur_frame       <= idle_lvl ? 32'hFFFF_FFFF : 32'd0;
             end
           end else begin
-            since_edge <= since_nx;
+            elapsed <= edge1 ? 20'd1 : elapsed_next;
             if (do_sample) begin
               cur_frame[bit_idx[4:0]] <= maj_bit;
               last_active_bit         <= last_act_nx;
