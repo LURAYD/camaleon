@@ -217,6 +217,24 @@ module iscpe_micro_fsm (
   // ALU combinational
   wire [31:0] alu_a = regs[r_d];
   wire [31:0] alu_b = w[20] ? {16'd0, w[15:0]} : regs[r_s_al];
+
+  // One local barrel shifter for SHL (5) and SHR (6). Reverse the wires
+  // for SHR. Fixed stages keep CRC alignment and stall decode off this path.
+  wire shift_right = w[22];
+  wire [31:0] shift_stage [0:5];
+  wire [31:0] shift_result;
+  genvar bit_no, stage;
+  generate
+    for (bit_no = 0; bit_no < 32; bit_no = bit_no + 1) begin : gen_shift_order
+      assign shift_stage[0][bit_no] = shift_right ? alu_a[31-bit_no] : alu_a[bit_no];
+      assign shift_result[bit_no] = shift_right ? shift_stage[5][31-bit_no] : shift_stage[5][bit_no];
+    end
+    for (stage = 0; stage < 5; stage = stage + 1) begin : gen_shift_stage
+      assign shift_stage[stage+1] = alu_b[stage] ? (shift_stage[stage] << (1 << stage))
+                                                : shift_stage[stage];
+    end
+  endgenerate
+
   reg  [31:0] alu_res;
   always @(*) begin
     case (w[24:21])
@@ -225,8 +243,7 @@ module iscpe_micro_fsm (
       4'd2:    alu_res = alu_a & alu_b;
       4'd3:    alu_res = alu_a | alu_b;
       4'd4:    alu_res = alu_a ^ alu_b;
-      4'd5:    alu_res = alu_a << alu_b[4:0];
-      4'd6:    alu_res = alu_a >> alu_b[4:0];
+      4'd5, 4'd6: alu_res = shift_result;
       default: alu_res = alu_a;
     endcase
   end
