@@ -23,6 +23,9 @@ jobs:
           python3 tests/test_scenarios.py
           python3 tests/test_bit_stuffing.py
 
+      - name: Run the protocol programs against simulated parts
+        run: python3 tests/test_protocols.py
+
       - name: Check the affine model and compare the RTL core to a subset oracle
         run: |
           python3 tests/test_affine.py
@@ -51,7 +54,7 @@ jobs:
           cd test
           make clean
           make
-          python3 -c "import xml.etree.ElementTree as ET, sys; r=ET.parse('results.xml').getroot(); tests=len(list(r.iter('testcase'))); errs=len(list(r.iter('failure')))+len(list(r.iter('error'))); skips=len(list(r.iter('skipped'))); print(f'cocotb RTL: {tests} tests, {errs} failures/errors, {skips} skipped'); sys.exit(1 if tests<27 or errs or skips else 0)"
+          python3 -c "import xml.etree.ElementTree as ET, sys; r=ET.parse('results.xml').getroot(); tests=len(list(r.iter('testcase'))); errs=len(list(r.iter('failure')))+len(list(r.iter('error'))); skips=len(list(r.iter('skipped'))); print(f'cocotb RTL: {tests} tests, {errs} failures/errors, {skips} skipped'); sys.exit(1 if tests<45 or errs or skips else 0)"
 
       - name: Run third-party cocotbext protocol oracle tests (UART/SPI/I2C)
         run: |

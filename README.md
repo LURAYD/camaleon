@@ -19,6 +19,20 @@ Because the line code, bit timing and framing are registers rather than fixed lo
 | Manchester | IEEE 802.3 polarity, gapless multi-byte TX, hardware RX with mid-bit clock recovery, CRC-32 |
 | NRZI | USB low-speed line code, TX and hardware RX |
 | Bit stuffing | USB rule (0 after six 1s) across chained frames, CAN rule (complement after five equal bits), missing-stuff detection |
+| USB low speed | Host SETUP transaction with SYNC, PIDs, CRC-5, CRC-16 and end of packet, handshake read back |
+| CAN 2.0A | Data frames with stuffing and CRC-15 at 500 kbit/s and 1 Mbit/s, ACK slot read back |
+| JTAG | IDCODE, BYPASS and a register write and read through scans of 1 to 32 bits |
+| SWD | Connection sequence, DP and AP access, parity, FAULT and no-answer recovery |
+| MDIO | Clause 22 register read and write at 2.5 MHz |
+| PS/2 | Keyboard bytes with parity and framing checks, commands with the keyboard's ACK bit |
+| HDLC | Flags, zero insertion and FCS-16 with no gap between bytes, 1 Mbit/s |
+| I²S | 16-bit stereo in both directions, 48.8 kHz |
+| Quad SPI | Fast Read Quad Output (0x6B), four cells receiving in the same clock |
+| LIN 2.x | Commander: break, sync, protected identifier, response with enhanced checksum |
+| SENT | Sensor frames with calibration pulse and CRC-4 |
+| MIL-STD-1553B | Bus controller: syncs, Manchester words with parity, status word check, 1 Mbit/s |
+
+The last twelve are firmware only, 24 to 92 words each. Their [limits](WRITEUP.md#v-competitive-positioning--honest-scope-limits) are listed in the writeup. They run against [simulated parts](tests/devices.py) written for this project from each protocol's rules, not against real devices.
 
 Two features go beyond firmware-defined protocols:
 
@@ -28,7 +42,7 @@ Two features go beyond firmware-defined protocols:
 **Start here:**
 
 - [Demo](#demo-learn-a-part-then-replace-it): Camaleón learns a part from its wires and replaces it
-- [examples/](examples/README.md): programming guide, the assembler, and UART, SPI and I²C example programs
+- [examples/](examples/README.md): programming guide, the assembler, and one program per protocol
 - [docs/ARCHITECTURE_SPEC.md](docs/ARCHITECTURE_SPEC.md): pins, ISA and host SPI commands
 - [WRITEUP.md](WRITEUP.md): design, verification, physical design and limits
 
@@ -105,9 +119,9 @@ The first response byte of Host SPI `STATUS_READ` (0x02) uses the three previous
 - `src/`: Synthesizable Verilog-2005 RTL (`project.v` + `iscpe_*.v`), `config.json`, `pdn_cfg.tcl`, and SRAM blackbox `RM_IHPSG13_1P_512x32_c2_bm_bist_bb.v`.
 - `librelane_plugin_camaleon/`: LibreLane IHP CMOS5L SRAM sign-off plugin (`ExtendPowerStripes`, `BuffersOnSramPins`, `DiodesOnSramPins`, Netgen LVS JSON escape fix).
 - `model/`: Cycle-accurate Python golden model (`isa.py`, `wire_cell.py`, `learn_unit.py`, `micro_fsm.py`, `crc_unit.py`, `host_spi.py`, `chip.py`).
-- `examples/`: Programming guide, `build.py` (assemble to `.hex` + host load bytes), UART / SPI / I²C example programs used by the scenario tests, and the takeover demo.
-- `tests/`: `test_scenarios.py` (11/11 golden suites) and `test_bit_stuffing.py` (USB/CAN stuffing against a reference stuffer), and `test_mutants.py` (18/18 Python model mutants killed).
-- `test/`: `cocotb` RTL/GL testbench (`test.py`, 27/27 tests) + `test/oracle/` third-party `cocotbext` UART/SPI/I²C oracle tests (4/4 tests).
+- `examples/`: Programming guide, `build.py` (assemble to `.hex` + host load bytes), one program per protocol, and the takeover demo.
+- `tests/`: `test_scenarios.py` (11/11 golden suites) and `test_bit_stuffing.py` (USB/CAN stuffing against a reference stuffer), `test_protocols.py` (twelve protocol programs against the simulated parts in `devices.py`), and `test_mutants.py` (18/18 Python model mutants killed).
+- `test/`: `cocotb` RTL/GL testbench (`test.py`, 45/45 tests) + `test/oracle/` third-party `cocotbext` UART/SPI/I²C oracle tests (4/4 tests).
 - `docs/`: `ARCHITECTURE_SPEC.md`, Tiny Tapeout `info.md` and the replay of the takeover demo (`takeover.html`).
 - `.github/workflows/`: `gds.yaml`, `test.yaml`, and `docs.yaml` for `ttihp27a`.
 
@@ -116,6 +130,9 @@ The first response byte of Host SPI `STATUS_READ` (0x02) uses the three previous
 # 1. Python golden model (11/11 scenario suites) and bit stuffing
 python tests/test_scenarios.py
 python tests/test_bit_stuffing.py
+
+# USB, CAN, JTAG, SWD, MDIO, PS/2, HDLC, I2S, Quad SPI, LIN, SENT and MIL-STD-1553B programs
+python tests/test_protocols.py
 
 # Affine firmware, differential core checks and deadline/reset bench
 python tests/test_affine.py
@@ -133,7 +150,7 @@ python tests/benchmark_comparison.py
 # 2. Mutation testing of the Python model (18/18 killed)
 python tests/test_mutants.py
 
-# 3. cocotb RTL verification (27/27 tests, Icarus Verilog)
+# 3. cocotb RTL verification (45/45 tests, Icarus Verilog)
 (cd test && make)
 
 # 4. Unmodified third-party cocotbext protocol oracles (UART, SPI, I2C — 4/4 tests)

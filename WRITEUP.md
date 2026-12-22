@@ -16,7 +16,7 @@
 3. **An autonomous hardware reflex transponder (`UNIT_REFLEX`, `WC0 → WC1`)** that triggers deterministic hardware-timed replies with payload forwarding completely decoupled from Micro-FSM SRAM, CRC, or FIFO stalls.
 4. **A 32-bit binary Micro-FSM orchestrator** executing from one hardened **IHP `RM_IHPSG13_1P_512x32_c2_bm_bist` 16-kbit SRAM** macro alongside a programmable 1-to-32-bit **MSB-aligned nibble-serial CRC engine** and four Host-SPI-accessible FIFOs.
 
-The affine reply unit learns stateless byte transformations from observed frame pairs and abstains on uncovered requests. The verification suite includes 11 baseline Python scenarios, an affine model check, a bit-stuffing check, 27 full-chip RTL tests, two boundary benches, four tests using three third-party protocol libraries and 18 mutations of the Python model. For direct REFLEX requests, the measured WC0-event-to-WC1-output delay in the internal-clock tests was the programmed delay plus two cycles. The separate affine path delivered all 494 held-out replies across two transformations at the programmed 11-cycle deadline from acceptance. Generic synthesis with Yosys 0.71 produced 3,570 flip-flops and one black-box SRAM after flattening.
+The affine reply unit learns stateless byte transformations from observed frame pairs and abstains on uncovered requests. The verification suite includes 11 baseline Python scenarios, an affine model check, a bit-stuffing check, twelve protocol programs run against simulated parts, 45 full-chip RTL tests, two boundary benches, four tests using three third-party protocol libraries and 18 mutations of the Python model. For direct REFLEX requests, the measured WC0-event-to-WC1-output delay in the internal-clock tests was the programmed delay plus two cycles. The separate affine path delivered all 494 held-out replies across two transformations at the programmed 11-cycle deadline from acceptance. Generic synthesis with Yosys 0.71 produced 3,570 flip-flops and one black-box SRAM after flattening.
 
 ---
 
@@ -188,14 +188,19 @@ Camaleón is verified by four CI verification layers (`.github/workflows/test.ya
 | Verification Layer | Suite | Scope | Result |
 | :--- | :--- | :--- | :---: |
 | **1. Golden Model** | [`tests/test_scenarios.py`](tests/test_scenarios.py) | UART (±2% drift), SPI Master↔Target, I²C + 250-cyc stretch, WS2812, Manchester + CRC-32, LEARN→MIMIC→FUZZ, Blind UART Auto-Learn, 1-Wire + 3-FF Maj, Host SPI boot, Gapless `tx_shadow` Manchester/NRZI, REFLEX arbitration, RX overrun, reset and SPI bursts | **11 / 11 PASS** |
-| **2. RTL Simulation** | [`test/test.py`](test/test.py) | Full-chip `tt_um_lurayd_camaleon` Verilog-2005 + IHP SRAM behavioral model via `cocotb` / Icarus | **27 / 27 PASS** |
+| **2. RTL Simulation** | [`test/test.py`](test/test.py) | Full-chip `tt_um_lurayd_camaleon` Verilog-2005 + IHP SRAM behavioral model via `cocotb` / Icarus | **45 / 45 PASS** |
 | **Bit stuffing** | [`tests/test_bit_stuffing.py`](tests/test_bit_stuffing.py) + RTL test 26 | Three loopback cases compare bit centers against a reference stuffer for USB-style NRZI and CAN-style equal-bit runs. A fourth checks missing-stuff detection. Two external-clock cases check both raw data and payload when the last sample coincides with frame completion. | **6 / 6 cases** |
+| **Protocol programs** | [`tests/test_protocols.py`](tests/test_protocols.py) + 18 RTL tests | USB low speed, CAN, JTAG, SWD, MDIO, PS/2, HDLC, I²S, Quad SPI, LIN, SENT and MIL-STD-1553B against [simulated parts](tests/devices.py), including wrong parity, wrong checksum, missing answers and refused requests | **18 / 18 cases** |
 | **3. Third-Party Oracles** | [`test/oracle/test_oracles.py`](test/oracle/test_oracles.py) | Unmodified `cocotbext-uart` (`UartSource`/`UartSink`), `cocotbext-spi` (`SpiSlaveBase`), `cocotbext-i2c` (`I2cMemory` 0x50 EEPROM) wired directly to physical DUT pads | **4 / 4 PASS** |
 | **4. Mutation Testing** | [`tests/test_mutants.py`](tests/test_mutants.py) | 18 targeted Python model mutations across WC, LEARN, CRC, REFLEX, SPI, and top-level loopback | **18 / 18 (100.0%) KILLED** |
 
 **Autonomous experiment.** Test 24 loads one image over SPI and reboots it without rewriting SRAM for NRZ at 8 clocks/bit, Manchester at 12 and PWM at 16 and 52. Each run observes four acquisition frames, ten training pairs including a duplicate, two validation pairs and three previously unseen requests. All twelve replies matched the independent pad oracle at the programmed 11-cycle deadline. Test 25 checks silence after a timeout, contradictory formats, a corrupted PWM stop at slot 38 and a wrong validation response. The [model test](tests/test_auto_reply.py) compares the assembled classifier with an enumerated dictionary of 768 valid 44-slot patterns and all 33,792 single-slot flips. Some flips yield another valid payload. This test checks template membership given sampled slots, excluding timing recovery.
 
 **Replacing a working device.** [Test 27](test/test.py) connects P0 to the same wire as the reference answers. The reference is the Q&A watchdog table published for the TI TPS6593-Q1 (SLVSE83B, table 8-9): 16 questions with four answers each, carried here as 8N1 bytes instead of SPI or I²C. The program hears 36 requests, which determine a rank-seven map. The reference is then removed. After two unanswered requests, Camaleón answers all 64 correctly, including 28 that it never heard. The test fails if both devices drive the wire at once. The [demo page](docs/takeover.html) replays a model run, and the [specification](docs/ARCHITECTURE_SPEC.md#takeover) lists the limits.
+
+**Twelve more protocols without new hardware.** Each program in [`examples/`](examples/README.md) takes 24 to 92 of the 512 words. The part at the other end of the wires is a [separate simulation](tests/devices.py) that sees only pin levels. It has its own CRC, line decoding and timing code, and it stops the test when a rule of the protocol is broken. The model test runs every protocol at its real bit rate and fails if both sides drive a pin to different levels. The RTL tests repeat the same 18 cases through the host SPI port, with shorter bit times for PS/2, LIN and SENT because those take up to 816,000 clocks. We wrote both sides, so a rule that we misread could be wrong in both. The published USB GET_DESCRIPTOR packet is the one external vector.
+
+Writing the parts exposed five faults in the first version of the programs: LIN started a new frame before the last stop bit of the response had ended, PS/2 sent a second command before reading the reply to the first, a PS/2 command could start while the keyboard was still clocking a byte, SWD did not reconnect after a request without an answer, and SENT pulses were off by three clocks.
 
 **Transfer across encodings.** [Test 22](test/test.py) trains the seeded CRC-8 mapping once using nine NRZ pairs. The same 93-word image reconfigures the wire cells for Manchester and then low-pulse PWM. Each stage checks a training pair with the basis frozen and queries all 247 held-out inputs in shuffled order (seed 2702). The test compares every P0 data and enable sample with an independent waveform generator. All 494 replies start 11 clocks after WC0 acceptance under concurrent CRC work. The first driven samples are at indices 94 and 93 respectively, relative to the stimulus start. Acceptance depends on the receive encoding. A Manchester symbol missing its mid-bit transition elicited no reply. The experiment assumes eight clocks per bit, idle gaps and known encoding changes. The firmware specifies the line codes.
 
@@ -262,7 +267,17 @@ The reproducible campaign in [`tests/benchmark_comparison.py`](tests/benchmark_c
 
 **10BASE-T.** The Manchester encoder and the IEEE 802.3 CRC-32 are in place, but full-rate 10BASE-T is not. At 50 MHz, 10 Mbps Manchester needs 2.5-cycle half-bits, which the integer `t_split` timers cannot produce. The tested transmitter runs at 6 cycles per bit (8.33 Mbps). Exact 10 Mbps would need a 60 MHz clock, at which timing has not been closed. Link pulses and the differential line driver are not implemented, and hardware Manchester receive with clock recovery has been tested at 12 to 20 cycles per bit.
 
-**USB and CAN.** Bit stuffing, NRZI and CRC cover the bit level of both. A complete USB low-speed device would also need the SYNC/PID/EOP packet layer in firmware and a complementary D-/D+ pair with the SE0 end-of-packet state, which has not been demonstrated. CAN arbitration needs a transmitter that stops at the first bit where the bus differs from what it sent; the cells count such differences but do not stop on them, and CAN needs an external transceiver.
+**Protocol programs.** All twelve have been tested in simulation only, and each covers one role:
+
+- **USB low speed:** the host side of one SETUP transaction, at 1.515 Mbit/s (1 % above nominal, inside the 1.5 % limit). Data stages, keep-alive signaling and the device role are not implemented.
+- **CAN:** transmits frames of eight bytes. It has no receiver, arbitration, error frames or retransmission. Arbitration needs a transmitter that stops at the first bit where the bus differs from what it sent; the cells count such differences but do not stop on them.
+- **HDLC and SENT:** transmit only.
+- **LIN:** the commander reads a response with the enhanced checksum. It does not write to a responder.
+- **MIL-STD-1553B:** the bus controller sends receive commands (data to the terminal). Terminal-to-controller transfers are not implemented.
+- **Quad SPI:** reads eight bytes per request.
+- **I²S:** runs at 48.8 kHz, because 50 MHz has no integer divider for 48 kHz.
+
+CAN, LIN and MIL-STD-1553B need external transceivers.
 
 ---
 

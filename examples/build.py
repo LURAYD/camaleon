@@ -10,7 +10,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from examples import i2c, spi, uart
+from examples import (can, hdlc, i2c, i2s, jtag, lin, mdio, mil1553, ps2, qspi, sent, spi, swd, uart,
+                      usb)
 from model.auto_reply import auto_reply_program, takeover_program
 from model.host_spi import CMD_CTRL_WRITE, CMD_SRAM_WRITE
 from model.isa import assemble_to_words, disassemble_word
@@ -22,6 +23,8 @@ PROGRAMS = {
     "i2c_write": i2c.write_program,
     "auto_reply": auto_reply_program,
     "takeover": takeover_program,
+    **{m.__name__.split(".")[-1]: m.program
+       for m in (usb, can, jtag, swd, mdio, ps2, hdlc, i2s, qspi, lin, sent, mil1553)},
 }
 
 

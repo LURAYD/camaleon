@@ -1527,3 +1527,57 @@ async def test_27_takeover(dut):
     # One slot per bit (NRZ), eight clocks per bit, seven independent examples.
     # The board starts mid-frame, so the first measurement is rejected and retried.
     assert [await h.pop_fifo1() for _ in range(3)] == [1, 8, 7]
+
+
+# The protocol examples, one test each, against the same simulated parts as the Python model.
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "tests")))
+from test_protocols import cases, verify
+
+
+class PartHarness(DutHarness):
+    """Host SPI and a simulated part running at the same time."""
+
+    part = None
+
+    async def step(self, cycles: int = 1) -> int:
+        for _ in range(cycles):
+            bus = await super().step()
+            if self.part:
+                out, oe = self.part.step(bus)
+                chip_out, chip_oe = int(self.dut.uio_out.value), int(self.dut.uio_oe.value)
+                assert not chip_oe & oe & (chip_out ^ out), "both sides drive the same pin"
+                self.ext_out, self.ext_oe = out, oe
+        return bus
+
+
+def _protocol_test(name):
+    async def run(dut):
+        case = cases(fast=True)[name]
+        cocotb.start_soon(Clock(dut.clk, 20, units="ns").start())
+        h = PartHarness(dut)
+        await h.reset(pull_levels=case.device.pull)
+        await h.load_program(case.program)
+        h.part = case.device
+        send, fifo1, fifo2 = list(case.send), [], []
+        while send and len(send) > len(case.send) - 8:
+            await h.push_fifo0(send.pop(0))
+        await h.start_fsm()
+        for _ in range(500):
+            if len(fifo1) >= len(case.fifo1) and len(fifo2) >= len(case.fifo2) and not send:
+                break
+            status = (await h.spi_xfer([CMD_STATUS_READ, 0, 0]))[1]
+            if status & 0x20:
+                fifo1.append(await h.pop_fifo1())
+            if status & 0x10:
+                fifo2.append(await h.pop_fifo2())
+            if send and not status & 0x08:
+                await h.push_fifo0(send.pop(0))
+        await h.step(1500)  # let the part finish the last message
+        verify(case, fifo1, fifo2)
+
+    run.__name__ = run.__qualname__ = f"test_protocol_{name}"
+    return cocotb.test()(run)
+
+
+for _case in cases():
+    globals()[f"test_protocol_{_case}"] = _protocol_test(_case)
