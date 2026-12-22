@@ -8,6 +8,7 @@
     }
   },
   "PL_TARGET_DENSITY_PCT": 48,
+  "PL_TIMING_DRIVEN": true,
   "CLOCK_PERIOD": 20,
   "FALLBACK_SDC_FILE": "dir::base.sdc",
   "SYNTH_STRATEGY": "DELAY 0",
@@ -50,7 +51,7 @@
   "FP_PDN_MULTILAYER": 0,
   "MAGIC_DEF_LABELS": 0,
   "MAGIC_WRITE_LEF_PINONLY": 1,
-  "DESIGN_REPAIR_MAX_WIRE_LENGTH": 250,
+  "DESIGN_REPAIR_MAX_WIRE_LENGTH": 400,
   "EXTRA_EXCLUDED_CELLS": ["sg13cmos5l_nor3_1", "sg13cmos5l_nor4_1"],
   "DIODE_CELL": "sg13cmos5l_antennanp/A",
   "MACROS": {

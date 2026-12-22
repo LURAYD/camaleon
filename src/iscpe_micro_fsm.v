@@ -169,9 +169,10 @@ module iscpe_micro_fsm (
   wire instr_stall = executing && (stall_wc_load || stall_fifo_pull || stall_wc_read ||
                                    stall_fifo_push || (wc1_reserved && writes_wc1));
 
-  // Acknowledge payload/raw only when the instruction actually consumes it.
+  // A WC_READ can only stall on its own destination FIFO. Other stalls
+  // must not extend the read acknowledgement and overrun detection path.
   assign wc_read_raw = w[19];
-  assign wc_rx_read = (executing && !host_start_pulse && !instr_stall &&
+  assign wc_rx_read = (executing && !host_start_pulse && !stall_wc_read &&
                        (op == OP_WC_READ) && !w[20]) ? (4'b0001 << r_d) : 4'd0;
 
   // Branch decision
@@ -253,8 +254,9 @@ module iscpe_micro_fsm (
   wire [18:0] pin_set_oe   = w[26] ? {w[5:0],   13'd0} : {11'd0, w[7:0]};
   wire [19:0] sleep_val    = w[26] ? regs[r_s_fp][19:0] : w[19:0];
 
-  // Decode the register data in parallel with backpressure. Only the
-  // write enable depends on stalls, never the selection of ALU operands.
+  // Decode the register data in parallel with backpressure. Only a FIFO
+  // pull and a reserved WC1 APPLY_LEARN can stall a register write.
+  // A WC_READ targeting a FIFO has reg_write cleared unconditionally.
   wire pin_sample = (w[4:0] < 5'd19) ? pins_in_sync[w[4:0]] : 1'b1;
   wire [31:0] pull_data = w[24] ? fifo3_dout : fifo0_dout;
   reg reg_write;
@@ -278,6 +280,7 @@ module iscpe_micro_fsm (
         reg_data = wc_rd_val;
       end
       OP_APPLY_LEARN: begin
+        reg_write = !(wc1_reserved && r_d == 2'd1);
         reg_dest = 2'd3;
         reg_data = {16'd0, learn_resp_delay};
       end
@@ -285,7 +288,10 @@ module iscpe_micro_fsm (
         reg_dest = 2'd3;
         reg_data = {10'd0, observe_data};
       end
-      OP_FIFO_PULL: reg_data = pull_data;
+      OP_FIFO_PULL: begin
+        reg_write = !stall_fifo_pull;
+        reg_data = pull_data;
+      end
       OP_CRC_READ: reg_data = crc_out;
       OP_DJNZ: reg_data = djnz_val;
       default: reg_write = 1'b0;
@@ -296,7 +302,7 @@ module iscpe_micro_fsm (
   always @(posedge clk) begin
     if (!rst_n || host_start_pulse || soft_rst) begin
       for (i = 0; i < 4; i = i + 1) regs[i] <= 32'd0;
-    end else if (executing && !instr_stall && reg_write) begin
+    end else if (executing && reg_write) begin
       regs[reg_dest] <= reg_data;
     end
   end
