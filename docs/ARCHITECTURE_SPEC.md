@@ -159,4 +159,4 @@ Causes are 0 no error, 1 invalid frame, 2 orphan response, 3 window expired, 4 c
 
 ## 6. RTL Resources
 
-Generic synthesis with Yosys 0.71 and `synth -noabc` counts 3,583 flip-flops with hierarchy and 3,570 with `-flatten`. The 16,384-bit SRAM macro is treated as a black box. The [commands and breakdown](../WRITEUP.md#generic-rtl-resource-counts) reproduce the figures. Physical occupancy needs a separate evaluation.
+Generic synthesis with Yosys 0.71 and `synth -noabc` counts 3,583 flip-flops with hierarchy and 3,570 with `-flatten`. The 16,384-bit SRAM macro is treated as a black box. The [commands and breakdown](DESIGN_NOTES.md#generic-rtl-resource-counts) reproduce the figures. Physical occupancy needs a separate evaluation.

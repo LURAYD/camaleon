@@ -239,7 +239,7 @@ class ProtocolChip:
     def estimated_budget(self) -> Dict[str, int]:
         """Autonomous responder snapshot of generic Yosys 0.71 synth -noabc, excluding SRAM bits.
 
-        Per-block totals retain hierarchy. See WRITEUP.md for reproduction.
+        Per-block totals retain hierarchy. See docs/DESIGN_NOTES.md for reproduction.
         """
         counts = {
             "wc0_wc1_flops": 2 * 383,

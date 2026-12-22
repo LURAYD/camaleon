@@ -32,7 +32,7 @@ Because the line code, bit timing and framing are registers rather than fixed lo
 | SENT | Sensor frames with calibration pulse and CRC-4 |
 | MIL-STD-1553B | Bus controller: syncs, Manchester words with parity, status word check, 1 Mbit/s |
 
-The last twelve are firmware only, 24 to 92 words each. Their [limits](WRITEUP.md#v-competitive-positioning--honest-scope-limits) are listed in the writeup. They run against [simulated parts](tests/devices.py) written for this project from each protocol's rules, not against real devices.
+The last twelve are firmware only, 24 to 92 words each. Their [limits](WRITEUP.md#5-limits) are listed in the writeup. They run against [simulated parts](tests/devices.py) written for this project from each protocol's rules, not against real devices.
 
 Two features go beyond firmware-defined protocols:
 
@@ -44,7 +44,8 @@ Two features go beyond firmware-defined protocols:
 - [Demo](#demo-learn-a-part-then-replace-it): Camaleón learns a part from its wires and replaces it
 - [examples/](examples/README.md): programming guide, the assembler, and one program per protocol
 - [docs/ARCHITECTURE_SPEC.md](docs/ARCHITECTURE_SPEC.md): pins, ISA and host SPI commands
-- [WRITEUP.md](WRITEUP.md): design, verification, physical design and limits
+- [WRITEUP.md](WRITEUP.md): how it works, what is new, verification, layout and limits, in ten minutes
+- [docs/DESIGN_NOTES.md](docs/DESIGN_NOTES.md): equations, experiments and measurements
 
 ## Demo: learn a part, then replace it
 
@@ -100,7 +101,7 @@ transfer_words = assemble_to_words(reply_program([
 ], crc_load=True))
 ```
 
-The [interface contract](docs/ARCHITECTURE_SPEC.md) covers pairing windows, output ownership, validation, and SPI command `0x41`. The [resource table](WRITEUP.md#generic-rtl-resource-counts) shows the cost of the new path.
+The [interface contract](docs/ARCHITECTURE_SPEC.md) covers pairing windows, output ownership, validation, and SPI command `0x41`. The [resource table](docs/DESIGN_NOTES.md#generic-rtl-resource-counts) shows the cost of the new path.
 
 ## Architecture Overview
 - **4 Spatial Wire Cells (`WC0`–`WC3`):** `WC0/1` (32-bit + `FUZZ` + double-buffered 0-dead-cycle `tx_shadow`) and `WC2/3` (16-bit) with a 16-bit `LUT4` register with three variable inputs (NRZ, NRZI, Manchester 802.3, PWM, 1-Wire), dual-split timer (`T_SPLIT0`/`T_SPLIT1`), open-drain & wait-for-release clock stretching (`CLK_INTERNAL_STRETCH`), hardware **Manchester IEEE 802.3 RX (+ mid-bit CDR)** & **USB Low-Speed NRZI RX** (`rx_enc`), 3-FF RX majority filter (`rx_maj_en`), PWM/1-Wire pulse-width RX decoder (`rx_pwm_mode`), and on-the-fly `STATIC_MASK`/`STATIC_VAL` extraction & mismatch counting (`mismatch_cnt`).
@@ -115,14 +116,14 @@ REFLEX reserves WC1 from acceptance through TX completion. Configure a TX-capabl
 The first response byte of Host SPI `STATUS_READ` (0x02) uses the three previously reserved low bits. Bit 2 reports WC1 reservation, bit 1 reports an unread RX result overwritten on any cell, and bit 0 reports a rejected or canceled REFLEX request. Bits 1 and 0 stay set until reset. Host `CTRL_WRITE` with 0x02 resets all subsystems, including a transmission waiting on a stopped external clock. See the [interface contract](docs/ARCHITECTURE_SPEC.md).
 
 ## Directory Layout
-- `WRITEUP.md`: IEEE / competition-grade technical paper covering silicon lineage (`T_LUIS → ISCPE-10 → Camaleón`), formal equations, IHP physical design, verification results, and real bugs caught.
+- `WRITEUP.md`: The competition write-up, with figures.
 - `src/`: Synthesizable Verilog-2005 RTL (`project.v` + `iscpe_*.v`), `config.json`, `pdn_cfg.tcl`, and SRAM blackbox `RM_IHPSG13_1P_512x32_c2_bm_bist_bb.v`.
 - `librelane_plugin_camaleon/`: LibreLane IHP CMOS5L SRAM sign-off plugin (`ExtendPowerStripes`, `BuffersOnSramPins`, `DiodesOnSramPins`, Netgen LVS JSON escape fix).
 - `model/`: Cycle-accurate Python golden model (`isa.py`, `wire_cell.py`, `learn_unit.py`, `micro_fsm.py`, `crc_unit.py`, `host_spi.py`, `chip.py`).
 - `examples/`: Programming guide, `build.py` (assemble to `.hex` + host load bytes), one program per protocol, and the takeover demo.
 - `tests/`: `test_scenarios.py` (11/11 golden suites) and `test_bit_stuffing.py` (USB/CAN stuffing against a reference stuffer), `test_protocols.py` (twelve protocol programs against the simulated parts in `devices.py`), and `test_mutants.py` (18/18 Python model mutants killed).
 - `test/`: `cocotb` RTL/GL testbench (`test.py`, 45/45 tests) + `test/oracle/` third-party `cocotbext` UART/SPI/I²C oracle tests (4/4 tests).
-- `docs/`: `ARCHITECTURE_SPEC.md`, Tiny Tapeout `info.md` and the replay of the takeover demo (`takeover.html`).
+- `docs/`: `ARCHITECTURE_SPEC.md`, `DESIGN_NOTES.md`, Tiny Tapeout `info.md`, the replay of the takeover demo (`takeover.html`) and the write-up figures (`python docs/figures.py` redraws them from the model).
 - `.github/workflows/`: `gds.yaml`, `test.yaml`, and `docs.yaml` for `ttihp27a`.
 
 ## Running Verification
