@@ -27,9 +27,25 @@ Two features go beyond firmware-defined protocols:
 
 **Start here:**
 
+- [Demo](#demo-learn-a-part-then-replace-it): Camaleón learns a part from its wires and replaces it
 - [examples/](examples/README.md): programming guide, the assembler, and UART, SPI and I²C example programs
 - [docs/ARCHITECTURE_SPEC.md](docs/ARCHITECTURE_SPEC.md): pins, ISA and host SPI commands
 - [WRITEUP.md](WRITEUP.md): design, verification, physical design and limits
+
+## Demo: learn a part, then replace it
+
+![Camaleón listens to a microcontroller, then answers in its place](docs/takeover.svg)
+
+Some power-management chips keep asking their microcontroller questions and reset the board when the right answers stop. In this simulation Camaleón listens to 36 of those exchanges. The microcontroller is then removed, and after two unanswered requests Camaleón answers on the same wire. It gives all 64 right answers, 28 of which it never heard. No host takes part after the program is loaded. Without Camaleón the same board resets.
+
+```sh
+python examples/takeover.py
+python examples/takeover.py --alone
+```
+
+[`docs/takeover.html`](docs/takeover.html) replays the run request by request (download it and open it in a browser). The [220-word program](model/auto_reply.py) contains neither the table nor the bit time. The answers are the Q&A watchdog table published for the TI TPS6593-Q1 (SLVSE83B, table 8-9). The real part uses SPI or I²C. Here each byte is one 8N1 frame, and the question order and fail limit are ours. [RTL test 27](test/test.py) runs the same board on the Verilog.
+
+This works because every answer bit is an XOR of request bits plus a constant, so seven independent examples fix all 64 answers. The [limits](docs/ARCHITECTURE_SPEC.md#takeover) matter: a device that breaks its rule only on a request that was never heard cannot be detected. This is a bench tool. Do not use it to defeat a watchdog in a safety system.
 
 ## Discover the line code and learn a reply
 
@@ -89,10 +105,10 @@ The first response byte of Host SPI `STATUS_READ` (0x02) uses the three previous
 - `src/`: Synthesizable Verilog-2005 RTL (`project.v` + `iscpe_*.v`), `config.json`, `pdn_cfg.tcl`, and SRAM blackbox `RM_IHPSG13_1P_512x32_c2_bm_bist_bb.v`.
 - `librelane_plugin_camaleon/`: LibreLane IHP CMOS5L SRAM sign-off plugin (`ExtendPowerStripes`, `BuffersOnSramPins`, `DiodesOnSramPins`, Netgen LVS JSON escape fix).
 - `model/`: Cycle-accurate Python golden model (`isa.py`, `wire_cell.py`, `learn_unit.py`, `micro_fsm.py`, `crc_unit.py`, `host_spi.py`, `chip.py`).
-- `examples/`: Programming guide, `build.py` (assemble to `.hex` + host load bytes), and UART / SPI / I²C example programs used by the scenario tests.
+- `examples/`: Programming guide, `build.py` (assemble to `.hex` + host load bytes), UART / SPI / I²C example programs used by the scenario tests, and the takeover demo.
 - `tests/`: `test_scenarios.py` (11/11 golden suites) and `test_bit_stuffing.py` (USB/CAN stuffing against a reference stuffer), and `test_mutants.py` (18/18 Python model mutants killed).
-- `test/`: `cocotb` RTL/GL testbench (`test.py`, 26/26 tests) + `test/oracle/` third-party `cocotbext` UART/SPI/I²C oracle tests (4/4 tests).
-- `docs/`: `ARCHITECTURE_SPEC.md` and Tiny Tapeout `info.md`.
+- `test/`: `cocotb` RTL/GL testbench (`test.py`, 27/27 tests) + `test/oracle/` third-party `cocotbext` UART/SPI/I²C oracle tests (4/4 tests).
+- `docs/`: `ARCHITECTURE_SPEC.md`, Tiny Tapeout `info.md` and the replay of the takeover demo (`takeover.html`).
 - `.github/workflows/`: `gds.yaml`, `test.yaml`, and `docs.yaml` for `ttihp27a`.
 
 ## Running Verification
@@ -104,6 +120,7 @@ python tests/test_bit_stuffing.py
 # Affine firmware, differential core checks and deadline/reset bench
 python tests/test_affine.py
 python tests/test_auto_reply.py
+python tests/test_takeover.py
 python tests/test_affine_core.py
 iverilog -g2005 -s tb_affine_control -o /tmp/control.vvp src/iscpe_affine.v test/tb_affine_control.v
 vvp /tmp/control.vvp
@@ -116,7 +133,7 @@ python tests/benchmark_comparison.py
 # 2. Mutation testing of the Python model (18/18 killed)
 python tests/test_mutants.py
 
-# 3. cocotb RTL verification (26/26 tests, Icarus Verilog)
+# 3. cocotb RTL verification (27/27 tests, Icarus Verilog)
 (cd test && make)
 
 # 4. Unmodified third-party cocotbext protocol oracles (UART, SPI, I2C — 4/4 tests)

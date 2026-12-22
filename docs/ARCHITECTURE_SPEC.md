@@ -127,6 +127,23 @@ While the unit is enabled, P0 is exclusive and stays high-impedance outside repl
 
 The format checks apply to the two discovery frames. During service the normal cell decoders are used. Finite validation cannot guarantee that the observed device is affine or stateless.
 
+### Takeover
+
+[takeover_program()](../model/auto_reply.py) takes 220 words. It shares the discovery code above, but P0 can be wired to P9: it stays high impedance until the program decides that the reference device is gone.
+
+1. Discovery runs as above. If the traffic does not fit, the program listens again instead of halting. FIFO1 then reports the number of positions per symbol and the period.
+2. The program learns from every request/answer pair for as long as the device answers. It counts the redundant pairs that agreed since the last increase or error.
+3. A request is unanswered if no pair completes within 16 symbol times of its end. The program needs two in a row, because a spike on an idle line can decode as a valid `0xFF` request.
+4. It takes over only after at least eight agreeing pairs. FIFO1 then reports the learned rank, which can be below nine. Requests outside the learned span get no answer. A contradiction blocks replies until reset.
+
+In 400 random model runs with a clean line, the program always took over when the device was removed after eleven or more requests, and it never gave a wrong answer. With fewer requests it sometimes stayed silent.
+
+Limits:
+
+- A device with an exception to its rule on a request that was never heard will be answered by the rule.
+- 8N1 has no parity. In one model run with injected spikes, a corrupted example that no later pair contradicted caused wrong answers.
+- The device must answer within 16 symbol times. If it is still connected and skips two valid requests in a row, both would drive the wire.
+
 ### SPI diagnostics
 
 `0x41 AFFINE_READ` takes a snapshot when the command is received. The host sends four dummy bytes and reads the following fields, without clearing the state.

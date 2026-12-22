@@ -1497,3 +1497,33 @@ async def test_26_bit_stuffing(dut):
         st = [await h.pop_fifo2()]
         check_case(case, line, t0, rx, st)
         dut._log.info("bit stuffing %s passed", name)
+
+
+@cocotb.test()
+async def test_27_takeover(dut):
+    """Learn a watchdog answerer from the wire and replace it with no host.
+
+    The board model in examples/takeover.py judges every reply with the answer
+    table that TI publishes. It fails if P0 drives while the original is present.
+    """
+    from examples.takeover import Board, SafetyChip, program
+
+    cocotb.start_soon(Clock(dut.clk, 20, units="ns").start())
+    h = DutHarness(dut)
+    await h.reset()
+    await h.load_program(program())
+    await h.start_fsm()
+    board = Board(bit=8)
+    h.ext_oe = 3 << 8
+    data = enable = 0
+    for _ in range((9 * 4 + 2 + 16 * 4) * SafetyChip.SLOT * 8):
+        request, reply = board.step(data, enable)
+        h.ext_out = request << 8 | reply << 9
+        await h.step()
+        data, enable = int(dut.uio_out.value) & 1, int(dut.uio_oe.value) & 1
+    verdict = board.verdict()
+    assert verdict == {"heard": 36, "missed": 2, "wrong": 0, "right": 64, "distinct": 64,
+                       "never_heard": 28, "fails": 0, "reset": False}, verdict
+    # One slot per bit (NRZ), eight clocks per bit, seven independent examples.
+    # The board starts mid-frame, so the first measurement is rejected and retried.
+    assert [await h.pop_fifo1() for _ in range(3)] == [1, 8, 7]

@@ -49,22 +49,16 @@ def _classify(timeout):
     return p + [(OP_LDI, "R0", 4), (OP_RET,)]
 
 
-def auto_reply_program(checks=2, max_pairs=32, timeout=262143, deadline=11):
-    """Run after reset on idle-high P8/P9. One image covers all three formats.
+def _discover(timeout, cal_edges):
+    """Find the line code and period of P8. Leave slots/bit in R2 and the period in R1.
 
-    Observe calibration traffic, one LEARN capture, then two isolated requests.
-    Learn until full rank, validate fresh pairs, then answer continuously on P0.
-    FIFO1 reports the detected slots/bit and bit period, or zero on rejection.
+    WC0 then receives P8, WC2 receives P9 and WC1 transmits on P0. Jumps to
+    "reject" when the traffic does not fit one of the three line codes.
     """
-    from .chip import EV_LEARN_DONE, EV_AFF_RESULT, EV_AFF_ERROR
-    if not 1 <= checks <= 65535 or not 9 <= max_pairs <= 255:
-        raise ValueError("Invalid validation or training budget")
-    if not 1 <= timeout <= 0xFFFFF or not 11 <= deadline <= 0xFFFF:
-        raise ValueError("Invalid timeout or response deadline")
-
+    from .chip import EV_LEARN_DONE
     p = [
         (OP_CFG_WC, "REFLEX", "ctrl", 0),
-        (OP_CFG_WC, "LEARN", "cal_edges_target", 6),
+        (OP_CFG_WC, "LEARN", "cal_edges_target", cal_edges),
         (OP_CFG_WC, "LEARN", "eop_mult", 15),
         (OP_START_LEARN, 8, PIN_NONE, 1),
         (OP_WAIT_EV, EV_LEARN_DONE, timeout, "@reject"),
@@ -120,6 +114,25 @@ def auto_reply_program(checks=2, max_pairs=32, timeout=262143, deadline=11):
         (OP_CFG_WC, 0, "period", "R3"), (OP_CFG_WC, 1, "period", "R3"),
         (OP_CFG_WC, 2, "period", "R3"),
         (OP_LDI, "R1", 0), (OP_ALU, "ADD", "R1", "R3"),
+    ]
+    return p
+
+
+def auto_reply_program(checks=2, max_pairs=32, timeout=262143, deadline=11):
+    """Run after reset on idle-high P8/P9. One image covers all three formats.
+
+    Observe calibration traffic, one LEARN capture, then two isolated requests.
+    Learn until full rank, validate fresh pairs, then answer continuously on P0.
+    FIFO1 reports the detected slots/bit and bit period, or zero on rejection.
+    """
+    from .chip import EV_AFF_RESULT, EV_AFF_ERROR
+    if not 1 <= checks <= 65535 or not 9 <= max_pairs <= 255:
+        raise ValueError("Invalid validation or training budget")
+    if not 1 <= timeout <= 0xFFFFF or not 11 <= deadline <= 0xFFFF:
+        raise ValueError("Invalid timeout or response deadline")
+
+    p = _discover(timeout, 6)
+    p += [
         (OP_CFG_WC, "AFFINE", "cycles", 65535),
         (OP_CFG_WC, "AFFINE", "mode", AFF_TRAIN), (OP_LDI, "R0", max_pairs),
         "train:", (OP_CALL, "@pair"), (OP_ALU, "CMP", "R3", 9),
@@ -137,3 +150,51 @@ def auto_reply_program(checks=2, max_pairs=32, timeout=262143, deadline=11):
         "reject:", (OP_STOP_WC, 15), (OP_FIFO_PUSH, 0, 1), (OP_HALT,),
     ]
     return p + _classify(timeout)
+
+
+def takeover_program(checks=8, deadline=11, timeout=0xFFFFF):
+    """Learn from a working device and replace it when it stops answering.
+
+    P8 listens to the requests and P9 to the answers. P0 can share the P9 wire:
+    it stays high impedance until the device leaves two valid requests in a row
+    unanswered for 16 bit times each, counted with the period measured on the wire.
+    One is not enough: a spike on an idle line can look like a 0xFF request. The
+    chip then takes over only if the last `checks` redundant pairs all agreed with what it
+    had learned. Requests outside the observed span, or a device that contradicts
+    the model, never get an answer.
+    FIFO1 reports slots/bit and period when the link is identified, and the
+    learned rank at the takeover.
+    """
+    from .chip import EV_AFF_RESULT, EV_AFF_ERROR, EV_WC0_DONE
+    if not 1 <= checks <= 0xFFFF or not 11 <= deadline <= 0xFFFF:
+        raise ValueError("Invalid check count or response deadline")
+    if not 1 <= timeout <= 0xFFFFF:
+        raise ValueError("Invalid timeout")
+    return ["start:"] + _discover(timeout, 32) + [
+        (OP_FIFO_PUSH, "R2", 1), (OP_FIFO_PUSH, "R1", 1),
+        (OP_CFG_WC, "AFFINE", "cycles", 65535), (OP_CFG_WC, "AFFINE", "mode", AFF_TRAIN),
+        (OP_ALU, "SHL", "R1", 4),               # R1 = longest wait for an answer
+        (OP_LDI, "R2", 0),                      # R2 = rank so far
+        "restart:", (OP_LDI, "R0", 0),          # R0 = agreeing pairs since the last error
+        "learn:", (OP_CFG_WC, "AFFINE", "ack", 3), (OP_START_WC, 5),
+        # The result and error events are sticky, so they can be read after the wait.
+        (OP_WAIT_EV, EV_WC0_DONE, 0), (OP_SLEEP, "R1"),
+        (OP_WAIT_EV, EV_AFF_RESULT | EV_AFF_ERROR, 4, "@silent"),
+        "answered:", (OP_OBSERVE,), (OP_ALU, "SHR", "R3", 17),
+        (OP_ALU, "CMP", "R3", 16), (OP_JMP, "GE", "@restart"),
+        (OP_ALU, "CMP", "R3", "R2"), (OP_JMP, "NZ", "@grew"),
+        (OP_ALU, "ADD", "R0", 1), (OP_JMP, "ALWAYS", "@learn"),
+        "grew:", (OP_LDI, "R2", 0), (OP_ALU, "ADD", "R2", "R3"), (OP_JMP, "ALWAYS", "@learn"),
+        # A mode write drops the unanswered request without poisoning the basis.
+        "silent:", (OP_CFG_WC, "AFFINE", "mode", AFF_TRAIN),
+        (OP_CFG_WC, "AFFINE", "ack", 3), (OP_START_WC, 5),
+        (OP_WAIT_EV, EV_WC0_DONE, 0), (OP_SLEEP, "R1"),
+        (OP_WAIT_EV, EV_AFF_RESULT | EV_AFF_ERROR, 4, "@gone"), (OP_JMP, "ALWAYS", "@answered"),
+        "gone:", (OP_CFG_WC, "AFFINE", "mode", AFF_TRAIN),
+        (OP_ALU, "CMP", "R0", checks), (OP_JMP, "LT", "@learn"),
+        (OP_STOP_WC, 4), (OP_CFG_WC, "AFFINE", "cycles", deadline),
+        (OP_CFG_WC, "AFFINE", "mode", AFF_RESPOND), (OP_FIFO_PUSH, "R2", 1),
+        "serve:", (OP_CFG_WC, "AFFINE", "ack", 3), (OP_START_WC, 1),
+        (OP_WAIT_EV, EV_AFF_RESULT | EV_AFF_ERROR, 0), (OP_JMP, "ALWAYS", "@serve"),
+        "reject:", (OP_STOP_WC, 15), (OP_JMP, "ALWAYS", "@start"),
+    ] + _classify(timeout)

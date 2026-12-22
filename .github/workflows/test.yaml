@@ -27,6 +27,7 @@ jobs:
         run: |
           python3 tests/test_affine.py
           python3 tests/test_auto_reply.py
+          python3 tests/test_takeover.py
           python3 tests/test_affine_core.py
           iverilog -g2005 -s tb_affine_control -o "$RUNNER_TEMP/affine.vvp" src/iscpe_affine.v test/tb_affine_control.v
           vvp "$RUNNER_TEMP/affine.vvp"
@@ -50,7 +51,7 @@ jobs:
           cd test
           make clean
           make
-          python3 -c "import xml.etree.ElementTree as ET, sys; r=ET.parse('results.xml').getroot(); tests=len(list(r.iter('testcase'))); errs=len(list(r.iter('failure')))+len(list(r.iter('error'))); skips=len(list(r.iter('skipped'))); print(f'cocotb RTL: {tests} tests, {errs} failures/errors, {skips} skipped'); sys.exit(1 if tests<26 or errs or skips else 0)"
+          python3 -c "import xml.etree.ElementTree as ET, sys; r=ET.parse('results.xml').getroot(); tests=len(list(r.iter('testcase'))); errs=len(list(r.iter('failure')))+len(list(r.iter('error'))); skips=len(list(r.iter('skipped'))); print(f'cocotb RTL: {tests} tests, {errs} failures/errors, {skips} skipped'); sys.exit(1 if tests<27 or errs or skips else 0)"
 
       - name: Run third-party cocotbext protocol oracle tests (UART/SPI/I2C)
         run: |

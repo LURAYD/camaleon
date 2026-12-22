@@ -11,7 +11,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from examples import i2c, spi, uart
-from model.auto_reply import auto_reply_program
+from model.auto_reply import auto_reply_program, takeover_program
 from model.host_spi import CMD_CTRL_WRITE, CMD_SRAM_WRITE
 from model.isa import assemble_to_words, disassemble_word
 
@@ -21,6 +21,7 @@ PROGRAMS = {
     "spi_target": spi.target_program,
     "i2c_write": i2c.write_program,
     "auto_reply": auto_reply_program,
+    "takeover": takeover_program,
 }
 
 

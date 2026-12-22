@@ -22,8 +22,19 @@ python examples/build.py i2c_write -l  # also prints the disassembly
 | `spi_target` | [spi.py](spi.py) | SPI mode 0 target clocked by the external SCLK | 17 words | same test, two chips wired together |
 | `i2c_write` | [i2c.py](i2c.py) | I²C controller write, ~416 kHz, open drain, ACK readback, clock stretching | 40 words | `test_i2c_master_with_clock_stretching` |
 | `auto_reply` | [../model/auto_reply.py](../model/auto_reply.py) | Detects NRZ, Manchester or PWM, then learns and answers a byte protocol | 207 words | RTL tests 24–25, `tests/test_auto_reply.py` |
+| `takeover` | [../model/auto_reply.py](../model/auto_reply.py), board in [takeover.py](takeover.py) | Learns a working device from its wires and replaces it when it stops answering | 220 words | RTL test 27, `tests/test_takeover.py` |
 
 The scenario tests in [`tests/test_scenarios.py`](../tests/test_scenarios.py) load exactly these programs and check every pin against independent bus models. The same tests also contain programs for WS2812, 1-Wire, Manchester with CRC-32, USB-style NRZI and the LEARN demo.
+
+## The takeover demo
+
+```sh
+python examples/takeover.py          # Camaleón learns, then replaces the microcontroller
+python examples/takeover.py --alone  # same board without Camaleón: it resets
+python examples/takeover_export.py   # rewrites docs/takeover.html and docs/takeover.svg from the run
+```
+
+Open [`docs/takeover.html`](../docs/takeover.html) in a browser to replay the run request by request. `takeover.py` also holds the simulated safety chip and microcontroller. RTL test 27 connects the same two devices to the Verilog.
 
 ## Loading a program from the host
 
