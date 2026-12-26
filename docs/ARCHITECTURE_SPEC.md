@@ -132,16 +132,18 @@ The format checks apply to the two discovery frames. During service the normal c
 [takeover_program()](../model/auto_reply.py) takes 220 words. It shares the discovery code above, but P0 can be wired to P9: it stays high impedance until the program decides that the reference device is gone.
 
 1. Discovery runs as above. If the traffic does not fit, the program listens again instead of halting. FIFO1 then reports the number of positions per symbol and the period.
-2. The program learns from every request/answer pair for as long as the device answers. It counts the redundant pairs that agreed since the last increase or error.
+2. The program learns from every request/answer pair for as long as the device answers. It counts the redundant pairs that agreed since the last error. Repeated requests are counted too, and a pair that raises the rank does not restart the count.
 3. A request is unanswered if no pair completes within 16 symbol times of its end. The program needs two in a row, because a spike on an idle line can decode as a valid `0xFF` request.
 4. It takes over only after at least eight agreeing pairs. FIFO1 then reports the learned rank, which can be below nine. Requests outside the learned span get no answer. A contradiction blocks replies until reset.
 
-In 400 random model runs with a clean line, the program always took over when the device was removed after eleven or more requests, and it never gave a wrong answer. With fewer requests it sometimes stayed silent.
+In 400 random model runs of the [watchdog demo](../examples/takeover.py) with a clean line, the program never gave a wrong answer. It always took over when the device was removed after at least 44 requests, which are eleven watchdog questions of four requests each. With fewer requests it sometimes stayed silent.
 
 Limits:
 
 - A device with an exception to its rule on a request that was never heard will be answered by the rule.
+- Repeated requests count as agreeing pairs, but they do not test whether the device is affine. In one model run, a non-affine device answered the same nine requests four times. No pair contradicted the learned map, so the program took over and answered six of seven new requests wrongly.
 - 8N1 has no parity. In one model run with injected spikes, a corrupted example that no later pair contradicted caused wrong answers.
+- Requests must arrive without being asked for. The program does not poll, so it cannot stand in for a bus controller that reads the question first.
 - The device must answer within 16 symbol times. If it is still connected and skips two valid requests in a row, both would drive the wire.
 
 ### SPI diagnostics

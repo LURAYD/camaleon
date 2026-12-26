@@ -82,7 +82,8 @@ listens. Seven independent examples fix all 64 answers here. Every further examp
 <h2>What this does and does not show</h2>
 <p>This is a replay of the cycle-accurate model. The same program passes on the Verilog and on the routed gate-level netlist.
 There is no fabricated chip yet. The answers come from the Q&amp;A watchdog table in the TI TPS6593-Q1 datasheet (SLVSE83B,
-table 8-9). The real part uses SPI or I²C; here each byte travels as one 8N1 frame, and the question order is ours.</p>
+table 8-9). In the real part, the microcontroller reads the question and writes the answer over SPI or I²C. Here the safety
+chip sends each question by itself as one 8N1 frame, and the question order is ours.</p>
 <p>Without Camaleón, the same board resets after <span id="alone"></span> unanswered requests. If a device breaks its own rule only on a request
 that was never heard, Camaleón cannot know and will answer by the rule. This is a bench tool: do not use it to defeat a
 watchdog in a safety system.</p>

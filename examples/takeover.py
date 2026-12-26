@@ -9,8 +9,9 @@ microcontroller is removed, it answers instead, including questions it never hea
 
 The answers are the published Q&A watchdog table of the TI TPS6593-Q1 (SLVSE83B,
 table 8-9), TPS65313-Q1 (SLDS222C, table 11-10) and TCAN1575-Q1 (SLLSFP9B, table 8-12).
-Simplifications: those parts use SPI or I2C, here each byte travels as one 8N1 frame
-{00, answer count, question}; the question order and the fail limit are our own.
+Simplifications: in those parts the microcontroller controls the bus, reads the question
+and writes the answer over SPI or I2C. Here the safety chip sends each question by itself,
+as one 8N1 frame {00, answer count, question}. The question order and the fail limit are ours.
 For bench use only. Do not use it to defeat a watchdog in a safety system.
 """
 
