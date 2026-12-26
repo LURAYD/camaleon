@@ -46,19 +46,20 @@ Two features go beyond firmware-defined protocols:
 - [docs/ARCHITECTURE_SPEC.md](docs/ARCHITECTURE_SPEC.md): pins, ISA and host SPI commands
 - [WRITEUP.md](WRITEUP.md): how it works, what is new, verification, layout and limits, in ten minutes
 - [docs/DESIGN_NOTES.md](docs/DESIGN_NOTES.md): equations, experiments and measurements
+- [fpga/](fpga/README.md): the learning demo on a Basys 3 board, with its measurements
 
 ## Demo: learn a part, then replace it
 
 ![Camaleón listens to a microcontroller, then answers in its place](docs/takeover.svg)
 
-Some power-management chips keep asking their microcontroller questions and reset the board when the right answers stop. In this simulation Camaleón listens to 36 of those exchanges. The microcontroller is then removed, and after two unanswered requests Camaleón answers on the same wire. It gives all 64 right answers, 28 of which it never heard. No host takes part after the program is loaded. Without Camaleón the same board resets.
+Some power-management chips expect the right answer to a question from their microcontroller, and reset the board when the answers stop. In this simulation Camaleón listens to 36 of those exchanges. The microcontroller is then removed, and after two unanswered requests Camaleón answers on the same wire. It gives all 64 right answers, 28 of which it never heard. No host takes part after the program is loaded. Without Camaleón the same board resets.
 
 ```sh
 python examples/takeover.py
 python examples/takeover.py --alone
 ```
 
-[`docs/takeover.html`](docs/takeover.html) replays the run request by request (download it and open it in a browser). The [220-word program](model/auto_reply.py) contains neither the table nor the bit time. The answers are the Q&A watchdog table published for the TI TPS6593-Q1 (SLVSE83B, table 8-9). The real part uses SPI or I²C. Here each byte is one 8N1 frame, and the question order and fail limit are ours. [RTL test 27](test/test.py) runs the same board on the Verilog.
+[`docs/takeover.html`](docs/takeover.html) replays the run request by request (download it and open it in a browser). The [220-word program](model/auto_reply.py) contains neither the table nor the bit time. The answers are the Q&A watchdog table published for the TI TPS6593-Q1 (SLVSE83B, table 8-9). In the real part, the microcontroller reads the question and writes the answer over SPI or I²C. Here the safety chip sends each question by itself as one 8N1 frame, and the question order and fail limit are ours. The demo tests the learning, not a replacement for that part. [RTL test 27](test/test.py) runs the same board on the Verilog.
 
 This works because every answer bit is an XOR of request bits plus a constant, so seven independent examples fix all 64 answers. The [limits](docs/ARCHITECTURE_SPEC.md#takeover) matter: a device that breaks its rule only on a request that was never heard cannot be detected. This is a bench tool. Do not use it to defeat a watchdog in a safety system.
 

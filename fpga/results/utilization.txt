@@ -1,0 +1,46 @@
+Copyright 1986-2022 Xilinx, Inc. All Rights Reserved. Copyright 2022-2025 Advanced Micro Devices, Inc. All Rights Reserved.
+---------------------------------------------------------------------------------------------------------------------------------------------
+| Tool Version : Vivado v.2025.1 (lin64) Build 6140274 Wed May 21 22:58:25 MDT 2025
+| Date         : Fri Dec 25 16:27:59 2026
+| Design       : placa
+| Device       : xc7a35tcpg236-1
+| Speed File   : -1
+| Design State : Routed
+---------------------------------------------------------------------------------------------------------------------------------------------
+
+Utilization Design Information
+
+Table of Contents
+-----------------
+1. Utilization by Hierarchy
+
+1. Utilization by Hierarchy
+---------------------------
+
++--------------------+-----------------------------------+------------+------------+---------+------+------+--------+--------+------------+
+|      Instance      |               Module              | Total LUTs | Logic LUTs | LUTRAMs | SRLs |  FFs | RAMB36 | RAMB18 | DSP Blocks |
++--------------------+-----------------------------------+------------+------------+---------+------+------+--------+--------+------------+
+| placa              |                             (top) |       8271 |       8267 |       0 |    4 | 4796 |      0 |      1 |          0 |
+|   (placa)          |                             (top) |       1145 |       1141 |       0 |    4 | 1109 |      0 |      0 |          0 |
+|   u_chip           |             tt_um_lurayd_camaleon |       6735 |       6735 |       0 |    0 | 3488 |      0 |      1 |          0 |
+|     (u_chip)       |             tt_um_lurayd_camaleon |         19 |         19 |       0 |    0 |   92 |      0 |      0 |          0 |
+|     gen_wc[0].u_wc |                   iscpe_wire_cell |        575 |        575 |       0 |    0 |  397 |      0 |      0 |          0 |
+|     gen_wc[1].u_wc |                 iscpe_wire_cell_2 |        624 |        624 |       0 |    0 |  397 |      0 |      0 |          0 |
+|     gen_wc[2].u_wc |   iscpe_wire_cell__parameterized0 |        369 |        369 |       0 |    0 |  267 |      0 |      0 |          0 |
+|     gen_wc[3].u_wc | iscpe_wire_cell__parameterized0_3 |        396 |        396 |       0 |    0 |  266 |      0 |      0 |          0 |
+|     u_affine       |                      iscpe_affine |        267 |        267 |       0 |    0 |  215 |      0 |      0 |          0 |
+|       (u_affine)   |                      iscpe_affine |         78 |         78 |       0 |    0 |   67 |      0 |      0 |          0 |
+|       core         |                      affine_reply |        190 |        190 |       0 |    0 |  148 |      0 |      0 |          0 |
+|     u_crc          |                         iscpe_crc |        729 |        729 |       0 |    0 |  175 |      0 |      0 |          0 |
+|     u_fifo0        |                        iscpe_fifo |         79 |         79 |       0 |    0 |  266 |      0 |      0 |          0 |
+|     u_fifo1        |        iscpe_fifo__parameterized0 |         93 |         93 |       0 |    0 |  266 |      0 |      0 |          0 |
+|     u_fifo2        |      iscpe_fifo__parameterized0_4 |         83 |         83 |       0 |    0 |  266 |      0 |      0 |          0 |
+|     u_fifo3        |        iscpe_fifo__parameterized1 |         63 |         63 |       0 |    0 |  135 |      0 |      0 |          0 |
+|     u_fsm          |                   iscpe_micro_fsm |       1447 |       1447 |       0 |    0 |  334 |      0 |      0 |          0 |
+|     u_learn        |                       iscpe_learn |        973 |        973 |       0 |    0 |  314 |      0 |      0 |          0 |
+|     u_spi          |                    iscpe_host_spi |        161 |        161 |       0 |    0 |   98 |      0 |      0 |          0 |
+|     u_sram         |                        iscpe_sram |        870 |        870 |       0 |    0 |    0 |      0 |      1 |          0 |
+|   u_mtx            |                        transmisor |         56 |         56 |       0 |    0 |   29 |      0 |      0 |          0 |
+|   u_prog           |                          programa |        191 |        191 |       0 |    0 |   31 |      0 |      0 |          0 |
++--------------------+-----------------------------------+------------+------------+---------+------+------+--------+--------+------------+
+* Note: The sum of lower-level cells may be larger than their parent cells total, due to cross-hierarchy LUT combining
